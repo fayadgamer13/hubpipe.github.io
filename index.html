@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HubPipe</title>
+    
+    <link rel="icon" type="image/png" href="/Images/favicon/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="/Images/favicon/favicon.svg" />
+    <link rel="shortcut icon" href="/Images/favicon/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/Images/favicon/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="HubPipe" />
+    <link rel="manifest" href="/Images/favicon/site.webmanifest" />
+
+    <script src="https://cdn.scaledrone.com/scaledrone.min.js"></script>
+    
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js";
+        import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-analytics.js";
+        import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser, updateProfile } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-auth.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyB66qIHfSITp8FhmE_F5mvYlrZ2fetzLwk",
+            authDomain: "hubpipe-84e1d.firebaseapp.com",
+            projectId: "hubpipe-84e1d",
+            storageBucket: "hubpipe-84e1d.firebasestorage.app",
+            messagingSenderId: "216900174133",
+            appId: "1:216900174133:web:a5dcc64db9d7cf676f0c7c",
+            measurementId: "G-X6CMEXN4H0"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const analytics = getAnalytics(app);
+        const auth = getAuth(app);
+
+        let drone = null;
+        let room = null;
+        window.currentUser = null;
+        window.pendingAttachment = null; 
+
+        window.activeRooms = [{ id: 'observable-general', name: 'general', type: 'group' }];
+        window.currentRoomId = 'observable-general';
+        window.friendsList = [];
+
+        window.handleAuth = function(event) {
+            event.preventDefault();
+            const email = document.getElementById('email').value;
+            const password = document.getElementById('password').value;
+
+            let baseUsername = email.split('@')[0];
+            if (!baseUsername.startsWith('@')) {
+                baseUsername = '@' + baseUsername;
+            }
+
+            if (window.isSignUpMode) {
+                createUserWithEmailAndPassword(auth, email, password)
+                    .then((userCredential) => {
+                        updateProfile(userCredential.user, {
+                            displayName: baseUsername,
+                            photoURL: "https://api.dicebear.com/7.x/bottts/svg?seed=" + baseUsername.replace('@', '')
+                        }).then(() => {
+                            const initialData = {
+                                name: baseUsername,
+                                pfp: "https://api.dicebear.com/7.x/bottts/svg?seed=" + baseUsername.replace('@', ''),
+                                bio: "Hello! I am new to HubPipe."
+                            };
+                            localStorage.setItem(`hubpipe_user_${userCredential.user.uid}`, JSON.stringify(initialData));
+
+                            alert("Account created successfully! Now you can sign in.");
+                            document.getElementById('switch-link').click();
+                        });
+                    })
+                    .catch((err) => alert(err.message));
+            } else {
+                signInWithEmailAndPassword(auth, email, password)
+                    .then((userCredential) => {
+                        const uid = userCredential.user.uid;
+                        let savedProfile = localStorage.getItem(`hubpipe_user_${uid}`);
+                        if (savedProfile) {
+                            savedProfile = JSON.parse(savedProfile);
+                        } else {
+                            savedProfile = {
+                                name: userCredential.user.displayName || baseUsername,
+                                pfp: userCredential.user.photoURL || "https://api.dicebear.com/7.x/bottts/svg?seed=default",
+                                bio: "Hello! I am new to HubPipe."
+                            };
+                            localStorage.setItem(`hubpipe_user_${uid}`, JSON.stringify(savedProfile));
+                        }
+
+                        window.currentUser = {
+                            uid: uid,
+                            name: savedProfile.name,
+                            pfp: savedProfile.pfp,
+                            bio: savedProfile.bio
+                        };
+                        
+                        document.getElementById('auth-screen').style.display = 'none';
+                        document.getElementById('chat-screen').style.display = 'flex';
+                        
+                        document.getElementById('profile-username-input').value = window.currentUser.name;
+                        document.getElementById('profile-pfp-preview').src = window.currentUser.pfp;
+                        document.getElementById('profile-bio-input').value = window.currentUser.bio;
+
+                        initScaleDrone(window.currentUser.name);
+                    })
+                    .catch((err) => alert(err.message));
+            }
+        };
+
+        function initScaleDrone(username) {
+            const safeSelfName = username.toLowerCase().replace(/[^a-z0-9]/g, '');
+            drone = new ScaleDrone('XIPWg3VjezdtvgAk', { data: { name: username } });
+
+            drone.on('open', error => {
+                if (error) return console.error(error);
+                window.renderRoomsList();
+                room = drone.subscribe(window.currentRoomId);
+                setupRoomListeners(room);
+
+                // Personal Inbound channel for background discovery of incoming DMs
+                const inboundRoomId = `observable-user-${safeSelfName}`;
+                const personalInboundRoom = drone.subscribe(inboundRoomId);
+                personalInboundRoom.on('data', (messagePayload, member) => {
+                    if (member.id === drone.clientId) return;
+                    const senderName = member.authData ? member.authData.name : "Guest";
+                    const targetDmRoomId = `observable-dm-${[window.currentUser.name, senderName].sort().join('-')}`;
+                    if (!window.activeRooms.some(r => r.id === targetDmRoomId)) {
+                        window.activeRooms.push({ id: targetDmRoomId, name: senderName, type: 'dm' });
+                        window.renderRoomsList();
+                    }
+                });
+            });
+        }
+
+        function parseMessageContent(payload) {
+            if (payload.type === 'file') {
+                if (payload.mime && payload.mime.startsWith('image/')) {
+                    return `<img src="${payload.data}" class="chat-shared-media" alt="shared image">`;
+                } else if (payload.mime && payload.mime.startsWith('video/')) {
+                    return `<video src="${payload.data}" class="chat-shared-media" controls></video>`;
+                } else {
+                    return `<a href="${payload.data}" download="${payload.name}" class="file-download-link">📁 Download File: ${payload.name}</a>`;
+                }
+            }
+            
+            if (payload.text) {
+                const urlRegex = /(https?:\/\/[^\s]+)/g;
+                return payload.text.replace(urlRegex, function(url) {
+                    return `<span class="intercepted-link" onclick="window.triggerLinkIntercept('${url}')">${url}</span>`;
+                });
+            }
+            return "";
+        }
+
+        function setupRoomListeners(roomInstance) {
+            roomInstance.on('data', (messagePayload, member) => {
+                const messageContainer = document.getElementById('messages-log');
+                const isMe = member.id === drone.clientId;
+                const msgEl = document.createElement('div');
+                msgEl.classList.add('message-row');
+                if (isMe) msgEl.classList.add('me');
+
+                const cleanHTML = parseMessageContent(messagePayload);
+                const senderName = member.authData ? member.authData.name : "Guest";
+
+                msgEl.innerHTML = `
+                    <div class="message-bubble">
+                        <div class="msg-author">${senderName}</div>
+                        <div class="msg-text">${cleanHTML}</div>
+                    </div>
+                `;
+                messageContainer.appendChild(msgEl);
+                messageContainer.scrollTop = messageContainer.scrollHeight; 
+            });
+        }
+
+        window.switchRoom = function(roomId) {
+            if (window.currentRoomId === roomId) return;
+            document.getElementById('messages-log').innerHTML = '';
+            if (room) room.unsubscribe();
+
+            window.currentRoomId = roomId;
+            window.renderRoomsList();
+            window.clearPendingAttachment();
+            window.closeEmojiPicker();
+            
+            const targetRoom = window.activeRooms.find(r => r.id === roomId);
+            const headerElement = document.getElementById('chat-header-title');
+            const inviteBtn = document.getElementById('invite-header-btn');
+            
+            if (targetRoom) {
+                headerElement.innerText = (targetRoom.type === 'dm' ? '' : '# ') + targetRoom.name;
+                document.getElementById('message-input').placeholder = `Type a message to ${targetRoom.name}...`;
+
+                if(targetRoom.type === 'group') {
+                    inviteBtn.style.display = 'flex';
+                    inviteBtn.setAttribute('onclick', `window.openInviteModal('${targetRoom.id}', '${targetRoom.name}')`);
+                } else {
+                    inviteBtn.style.display = 'none';
+                }
+            }
+
+            room = drone.subscribe(roomId);
+            setupRoomListeners(room);
+        };
+
+        window.renderRoomsList = function() {
+            const listContainer = document.getElementById('rooms-list');
+            listContainer.innerHTML = '';
+            window.activeRooms.forEach(roomItem => {
+                const item = document.createElement('div');
+                item.classList.add('channel-item');
+                if (roomItem.id === window.currentRoomId) item.classList.add('active');
+                
+                item.innerHTML = `
+                    <span>${(roomItem.type === 'dm' ? '' : '# ') + roomItem.name}</span>
+                    <button class="delete-room-btn" onclick="window.deleteChatRoom(event, '${roomItem.id}')">🗑️</button>
+                `;
+                item.onclick = () => window.switchRoom(roomItem.id);
+                listContainer.appendChild(item);
+            });
+        };
+
+        window.deleteChatRoom = function(event, roomId) {
+            event.stopPropagation(); 
+            if (confirm("Are you sure you want to delete this chat conversation pipeline?")) {
+                window.activeRooms = window.activeRooms.filter(r => r.id !== roomId);
+                
+                if (window.currentRoomId === roomId) {
+                    if (window.activeRooms.length > 0) {
+                        window.switchRoom(window.activeRooms[0].id);
+                    } else {
+                        document.getElementById('messages-log').innerHTML = '';
+                        document.getElementById('chat-header-title').innerText = "No Pipelines Active";
+                        if (room) room.unsubscribe();
+                    }
+                } else {
+                    window.renderRoomsList();
+                }
+            }
+        };
+
+        window.sendMessage = function(event) {
+            event.preventDefault();
+            const input = document.getElementById('message-input');
+            const text = input.value.trim();
+            
+            if (!room) return;
+
+            let payload = {};
+            if (window.pendingAttachment) {
+                payload = {
+                    type: 'file',
+                    data: window.pendingAttachment.data,
+                    name: window.pendingAttachment.name,
+                    mime: window.pendingAttachment.mime
+                };
+                window.clearPendingAttachment();
+            } else if (text) {
+                payload = { type: 'text', text: text };
+                input.value = '';
+            } else {
+                return;
+            }
+
+            drone.publish({
+                room: window.currentRoomId,
+                message: payload
+            });
+
+            const targetRoom = window.activeRooms.find(r => r.id === window.currentRoomId);
+            if (targetRoom && targetRoom.type === 'dm') {
+                const recipientSafeName = targetRoom.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+                drone.publish({
+                    room: `observable-user-${recipientSafeName}`,
+                    message: payload
+                });
+            }
+            window.closeEmojiPicker();
+        };
+
+        window.handleChatFileUpload = function(event) {
+            const file = event.target.files[0];
+            if (!file || !room) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                window.pendingAttachment = {
+                    data: e.target.result,
+                    name: file.name,
+                    mime: file.type
+                };
+                
+                const container = document.getElementById('attachment-preview-box');
+                container.style.display = "flex";
+                
+                if (file.type.startsWith('image/')) {
+                    document.getElementById('preview-render-slot').innerHTML = `<img src="${e.target.result}" style="max-height:60px; border-radius:4px;">`;
+                } else if (file.type.startsWith('video/')) {
+                    document.getElementById('preview-render-slot').innerHTML = `<span style="font-size:1.5rem;">🎥</span>`;
+                } else {
+                    document.getElementById('preview-render-slot').innerHTML = `<span style="font-size:1.5rem;">📁</span>`;
+                }
+                document.getElementById('preview-file-name').innerText = file.name;
+            };
+            reader.readAsDataURL(file);
+            event.target.value = '';
+        };
+
+        window.clearPendingAttachment = function() {
+            window.pendingAttachment = null;
+            document.getElementById('attachment-preview-box').style.display = "none";
+            document.getElementById('preview-render-slot').innerHTML = "";
+            document.getElementById('preview-file-name').innerText = "";
+        };
+
+        window.createNewChat = function() {
+            let inputVal = document.getElementById('modal-input').value.trim();
+            if (!inputVal) return;
+
+            let roomId = '';
+            let roomName = inputVal;
+
+            if (window.currentModalTab === 'dm') {
+                if (!inputVal.startsWith('@')) {
+                    inputVal = '@' + inputVal;
+                }
+                roomName = inputVal;
+                roomId = `observable-dm-${[window.currentUser.name, inputVal].sort().join('-')}`;
+            } else if (window.currentModalTab === 'group') {
+                roomName = inputVal;
+                roomId = `observable-group-${inputVal.toLowerCase().replace(/\s+/g, '-')}`;
+            } else if (window.currentModalTab === 'join') {
+                // Joining using an invite code token directly
+                roomId = inputVal;
+                if (!roomId.startsWith('observable-')) {
+                    alert("Invalid pipeline invite code formatting.");
+                    return;
+                }
+                // Determine a friendly display name from the token layout
+                roomName = roomId.replace('observable-group-', '').replace('observable-', '');
+            }
+
+            if (!window.activeRooms.some(r => r.id === roomId)) {
+                window.activeRooms.push({ id: roomId, name: roomName, type: window.currentModalTab === 'dm' ? 'dm' : 'group' });
+            }
+            window.closeModal();
+            window.switchRoom(roomId);
+        };
+
+        window.saveProfileChanges = function() {
+            let newName = document.getElementById('profile-username-input').value.trim();
+            const currentImgSrc = document.getElementById('profile-pfp-preview').src;
+            const newBio = document.getElementById('profile-bio-input').value.trim();
+
+            if (newName && !newName.startsWith('@')) {
+                newName = '@' + newName;
+                document.getElementById('profile-username-input').value = newName;
+            }
+
+            if(auth.currentUser) {
+                const firebasePhotoUrl = currentImgSrc.startsWith('data:') 
+                    ? "https://api.dicebear.com/7.x/bottts/svg?seed=" + (newName || auth.currentUser.uid).replace('@', '')
+                    : currentImgSrc;
+
+                updateProfile(auth.currentUser, { 
+                    displayName: newName || auth.currentUser.displayName,
+                    photoURL: firebasePhotoUrl 
+                }).then(() => {
+                    window.currentUser.name = newName || window.currentUser.name;
+                    window.currentUser.pfp = currentImgSrc;
+                    window.currentUser.bio = newBio;
+
+                    const updatePackage = {
+                        name: window.currentUser.name,
+                        pfp: window.currentUser.pfp,
+                        bio: window.currentUser.bio
+                    };
+                    localStorage.setItem(`hubpipe_user_${auth.currentUser.uid}`, JSON.stringify(updatePackage));
+                    
+                    alert("Profile settings completely saved!");
+                }).catch(err => alert(err.message));
+            }
+        };
+
+        window.logOutApp = function() {
+            signOut(auth).then(() => {
+                location.reload();
+            });
+        };
+
+        window.deleteAccountApp = function() {
+            if(confirm("Are you absolutely sure you want to delete your HubPipe Account? This cannot be undone.")) {
+                if(auth.currentUser) {
+                    const uid = auth.currentUser.uid;
+                    deleteUser(auth.currentUser).then(() => {
+                        localStorage.removeItem(`hubpipe_user_${uid}`);
+                        alert("Account completely deleted.");
+                        location.reload();
+                    }).catch(err => alert("Please re-authenticate or log back in before deleting safety profiles: " + err.message));
+                }
+            }
+        };
+    </script>
+
+    <style>
+        :root, [data-theme="dark"] {
+            --bg-dark: #0f0f11;
+            --panel-bg: #16161a;
+            --chat-bg: #1a1a20;
+            --text-main: #ffffff;
+            --text-muted: #8e8e93;
+            --accent-orange: #ff6b00;
+            --accent-hover: #e05e00;
+            --input-bg: #24242b;
+            --border: #2a2a32;
+        }
+        [data-theme="light"] {
+            --bg-dark: #f0f2f5;
+            --panel-bg: #ffffff;
+            --chat-bg: #f8f9fa;
+            --text-main: #1c1c1e;
+            --text-muted: #6e6e73;
+            --accent-orange: #ff6b00;
+            --accent-hover: #e05e00;
+            --input-bg: #f2f2f7;
+            --border: #e5e5ea;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+        body { background-color: var(--bg-dark); color: var(--text-main); min-height: 100vh; display: flex; justify-content: center; align-items: center; overflow: hidden; }
+
+        /* AUTH LAYOUT */
+        .auth-container { background-color: var(--panel-bg); border: 1px solid var(--border); border-radius: 16px; width: 100%; max-width: 400px; padding: 40px 30px; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }
+        .brand { text-align: center; margin-bottom: 32px; }
+        .brand h1 { font-size: 2.2rem; font-weight: 700; }
+        .brand h1 span { color: var(--accent-orange); }
+        .brand p { color: var(--text-muted); font-size: 0.9rem; margin-top: 4px; }
+        .form-group { margin-bottom: 20px; display: flex; flex-direction: column; gap: 8px; }
+        .form-group label { font-size: 0.8rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
+        .form-group input, .form-group select, .form-group textarea { background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); padding: 14px; border-radius: 8px; font-size: 1rem; outline: none; resize: none; }
+        .btn-primary { background-color: var(--accent-orange); color: #fff; border: none; padding: 14px; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; width: 100%; transition: 0.2s; }
+        .btn-primary:hover { background-color: var(--accent-hover); }
+        .switch-mode { text-align: center; margin-top: 24px; font-size: 0.9rem; color: var(--text-muted); }
+        .switch-mode a { color: var(--accent-orange); text-decoration: none; font-weight: 600; }
+
+        /* CHAT WORKSPACE CONTAINER */
+        .chat-container { display: none; width: 100vw; height: 100vh; background-color: var(--chat-bg); }
+        .sidebar { width: 320px; background-color: var(--panel-bg); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+        .sidebar-header { display: flex; justify-content: space-between; align-items: center; padding: 20px; border-bottom: 1px solid var(--border); }
+        .sidebar-header h2 { font-size: 1.3rem; }
+        .sidebar-header h2 span { color: var(--accent-orange); }
+        
+        .sidebar-content-view { flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; }
+        .view-panel { display: none; padding: 20px; flex-direction: column; gap: 15px; }
+        .view-panel.active-view { display: flex; }
+
+        /* NAVIGATION BAR */
+        .bottom-nav { display: flex; border-top: 1px solid var(--border); background-color: var(--panel-bg); }
+        .nav-tab { flex: 1; text-align: center; padding: 15px 0; cursor: pointer; color: var(--text-muted); font-size: 0.85rem; font-weight: 600; transition: 0.2s; }
+        .nav-tab.active-tab { color: var(--accent-orange); background: rgba(255, 107, 0, 0.05); }
+
+        .channel-item { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-left: 3px solid transparent; border-radius: 4px; cursor: pointer; transition: 0.2s; }
+        .channel-item.active { background-color: rgba(255, 107, 0, 0.1); border-left-color: var(--accent-orange); font-weight: 600; }
+        .delete-room-btn { background: none; border: none; font-size: 0.9rem; cursor: pointer; opacity: 0; transition: opacity 0.2s; padding: 2px 6px; border-radius: 4px; }
+        .channel-item:hover .delete-room-btn { opacity: 0.6; }
+        .delete-room-btn:hover { opacity: 1 !important; background: rgba(255, 59, 48, 0.2); }
+
+        .friend-row { display: flex; align-items: center; gap: 12px; background: var(--input-bg); padding: 10px; border-radius: 8px; margin-bottom: 8px; transition: 0.2s; }
+        .friend-row:hover { background: rgba(255, 107, 0, 0.05); border: 1px solid rgba(255, 107, 0, 0.2); }
+        .friend-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: #444; }
+
+        /* PROFILE INTERFACES */
+        .pfp-upload-container { display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative; margin-bottom: 15px; cursor: pointer; }
+        .pfp-overlay-label { margin-top: 6px; font-size: 0.8rem; color: var(--accent-orange); font-weight: 600; border-bottom: 1px dashed var(--accent-orange); }
+
+        /* CHAT CHANNELS DISPLAY & INLINE MEDIA */
+        .main-chat { flex-grow: 1; display: flex; flex-direction: column; height: 100%; position: relative; }
+        .chat-header { padding: 20px; background-color: var(--panel-bg); border-bottom: 1px solid var(--border); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+        .btn-invite { background: rgba(255,107,0,0.1); border: 1px solid var(--accent-orange); color: var(--accent-orange); font-size: 0.8rem; font-weight: 600; padding: 6px 12px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+        .btn-invite:hover { background: var(--accent-orange); color: white; }
+        
+        .messages-log { flex-grow: 1; padding: 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+        .message-row { display: flex; width: 100%; }
+        .message-row.me { justify-content: flex-end; }
+        .message-bubble { max-width: 60%; background-color: var(--panel-bg); border: 1px solid var(--border); padding: 12px 16px; border-radius: 12px; border-top-left-radius: 2px; overflow-wrap: break-word; word-break: break-all; }
+        .message-row.me .message-bubble { background-color: var(--accent-orange); border: none; border-top-left-radius: 12px; border-top-right-radius: 2px; color: white;}
+        .msg-author { font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px; font-weight: 600; }
+        
+        .chat-shared-media { max-width: 100%; max-height: 250px; border-radius: 8px; margin-top: 5px; display: block; border: 1px solid var(--border); }
+        .file-download-link { display: inline-block; background: var(--input-bg); padding: 8px 12px; border-radius: 6px; color: var(--accent-orange); font-size: 0.9rem; text-decoration: none; margin-top: 5px; border: 1px solid var(--border); }
+        .intercepted-link { color: #007aff; text-decoration: underline; cursor: pointer; font-weight: 500; }
+        .message-row.me .intercepted-link { color: #ffffff; text-decoration: underline; }
+
+        /* MULTIMEDIA CONTROL INPUT PANELS */
+        .input-area { padding: 20px; background-color: var(--panel-bg); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; position: relative; }
+        .input-form { display: flex; gap: 12px; align-items: center; }
+        .input-form input[type="text"] { flex-grow: 1; background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); padding: 14px 18px; border-radius: 8px; outline: none; }
+        .btn-attachment-clip { background: var(--input-bg); border: 1px solid var(--border); color: var(--text-muted); font-size: 1.2rem; width: 48px; height: 48px; border-radius: 8px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: 0.2s; }
+        .btn-attachment-clip:hover { color: var(--accent-orange); border-color: var(--accent-orange); }
+
+        /* EMOJI SYSTEM DRAWER */
+        .emoji-picker-container { display: none; position: absolute; bottom: 85px; right: 20px; width: 300px; height: 220px; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 99; flex-direction: column; overflow: hidden; }
+        .emoji-picker-header { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid var(--border); font-size: 0.8rem; color: var(--text-muted); }
+        .emoji-grid-viewport { flex-grow: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; padding: 10px; overflow-y: auto; text-align: center; }
+        .emoji-grid-viewport span { font-size: 1.4rem; cursor: pointer; transition: transform 0.1s; user-select: none; }
+        .emoji-grid-viewport span:hover { transform: scale(1.2); }
+
+        /* FILE ATTACHMENT PREVIEW TRAY */
+        .attachment-preview-box { display: none; background: var(--input-bg); border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; align-items: center; justify-content: space-between; gap: 12px; }
+        .preview-details { display: flex; align-items: center; gap: 12px; }
+        .btn-clear-preview { background: none; border: none; color: var(--text-muted); font-size: 1.1rem; cursor: pointer; padding: 4px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+        .btn-clear-preview:hover { color: #ff3b30; background: rgba(255,59,48,0.1); }
+
+        /* SETTING BOXES */
+        .setting-section { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+        .setting-section h4 { font-size: 0.9rem; color: var(--accent-orange); text-transform: uppercase; }
+        .setting-section p { font-size: 0.8rem; color: var(--text-muted); line-height: 1.3; }
+        .btn-danger { background-color: #ff3b30; color: white; border: none; padding: 10px; border-radius: 6px; cursor: pointer; font-weight: 600; margin-top: 5px; }
+
+        /* MODALS */
+        .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.6); display: flex; justify-content: center; align-items: center; z-index: 1000; }
+        .modal-card { background: var(--panel-bg); border: 1px solid var(--border); padding: 30px; border-radius: 12px; width: 90%; max-width: 420px; }
+        .modal-tabs { display: flex; gap: 10px; margin-top: 15px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+        .tab-btn { background: none; border: none; color: var(--text-muted); padding: 6px 12px; cursor: pointer; font-size: 0.9rem; font-weight: 600; }
+        .tab-btn.active { color: var(--accent-orange); border-bottom: 2px solid var(--accent-orange); }
+        .modal-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+        .btn-secondary { background: transparent; border: 1px solid var(--border); color: var(--text-main); padding: 10px 20px; border-radius: 8px; cursor: pointer; }
+        .btn-new-chat { background: var(--accent-orange); border: none; color: white; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; font-weight: bold; cursor: pointer; transition: 0.2s; }
+        
+        /* SHARE MODAL INVITATION BLOCKS */
+        .invite-token-pill { background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); font-family: monospace; font-size: 1rem; padding: 12px; border-radius: 6px; text-align: center; font-weight: bold; margin: 15px 0; letter-spacing: 0.5px; word-break: break-all; }
+        .share-actions-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 15px; }
+        .btn-share-grid-item { background: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); font-size: 0.8rem; font-weight: 600; padding: 12px 6px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; transition: 0.2s; }
+        .btn-share-grid-item:hover { border-color: var(--accent-orange); background: rgba(255,107,0,0.05); }
+
+        .btn-disabled-counter { background-color: var(--border) !important; color: var(--text-muted) !important; cursor: not-allowed !important; }
+    </style>
+</head>
+<body>
+
+    <div id="auth-screen" class="auth-container">
+        <div class="brand">
+            <h1>Hub<span>Pipe</span></h1>
+            <p>Connect instantly, seamlessly.</p>
+        </div>
+        <form id="auth-form" onsubmit="handleAuth(event)">
+            <div class="form-group">
+                <label for="email">Email Address</label>
+                <input type="email" id="email" placeholder="you@example.com" required>
+            </div>
+            <div class="form-group">
+                <label for="password">Password</label>
+                <input type="password" id="password" placeholder="••••••••" required>
+            </div>
+            <button type="submit" id="submit-btn" class="btn-primary">Sign In</button>
+        </form>
+        <div class="switch-mode">
+            <span id="switch-text">Don't have an account?</span> 
+            <a href="#" id="switch-link" onclick="toggleMode(event)">Sign Up</a>
+        </div>
+    </div>
+
+    <div id="chat-screen" class="chat-container">
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h2 id="panel-title-text">Pipelines</h2>
+                <button id="sidebar-action-btn" class="btn-new-chat" onclick="openModal()">+</button>
+            </div>
+            
+            <div class="sidebar-content-view">
+                <div id="panel-chats" class="view-panel active-view">
+                    <div id="rooms-list" class="channels-list"></div>
+                </div>
+
+                <div id="panel-friends" class="view-panel">
+                    <div class="form-group">
+                        <label>Add Friend by Handle</label>
+                        <input type="text" id="friend-search" placeholder="Type name and press Enter..." onkeyup="searchFriendsHandler(event)">
+                    </div>
+                    <div style="margin-top: 10px; margin-bottom: 5px;">
+                        <span style="font-size:0.8rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px; font-weight:600;">My Friends</span>
+                    </div>
+                    <div id="friends-list-container" style="display:flex; flex-direction:column; gap:4px;">
+                        </div>
+                </div>
+
+                <div id="panel-profile" class="view-panel">
+                    <div class="pfp-upload-container" onclick="document.getElementById('pfp-file-input').click()">
+                        <img id="profile-pfp-preview" src="" class="friend-avatar" style="width:80px; height:80px; border:2px solid var(--accent-orange);">
+                        <span class="pfp-overlay-label">Upload Profile Pic</span>
+                        <input type="file" id="pfp-file-input" accept="image/*" style="display:none;" onchange="processLocalImageFile(event)">
+                    </div>
+                    <div class="form-group">
+                        <label>Display Identity Name</label>
+                        <input type="text" id="profile-username-input">
+                    </div>
+                    <div class="form-group">
+                        <label>Custom Bio</label>
+                        <textarea id="profile-bio-input" rows="3" placeholder="Tell others about yourself..."></textarea>
+                    </div>
+                    <button class="btn-primary" onclick="saveProfileChanges()">Save Changes</button>
+                </div>
+
+                <div id="panel-settings" class="view-panel">
+                    <div class="setting-section">
+                        <h4>Notifications</h4>
+                        <p>Manage alerts, client system sound configurations and system DND hour controls.</p>
+                    </div>
+                    <div class="setting-section">
+                        <h4>Privacy & Security</h4>
+                        <p>Adjust your last seen statuses, blacklists, or filter group space indexing permissions.</p>
+                    </div>
+                    <div class="setting-section">
+                        <h4>Appearance</h4>
+                        <p>Switch configuration themes instantly across core pipeline blocks.</p>
+                        <button class="btn-secondary" style="padding:6px; font-size:0.85rem;" onclick="toggleAppTheme()">Switch Theme Layout</button>
+                    </div>
+                    <div class="setting-section">
+                        <h4>Data & Storage</h4>
+                        <p>Control client automatic content array storage streams.</p>
+                    </div>
+                    
+                    <button class="btn-primary" style="margin-top:10px;" onclick="logOutApp()">Log Out Session</button>
+                    <button class="btn-danger" onclick="deleteAccountApp()">Delete Profile Account</button>
+                </div>
+            </div>
+
+            <nav class="bottom-nav">
+                <div id="tab-nav-chats" class="nav-tab active-tab" onclick="switchSidebarView('chats')">Chats</div>
+                <div id="tab-nav-friends" class="nav-tab" onclick="switchSidebarView('friends')">Friends</div>
+                <div id="tab-nav-profile" class="nav-tab" onclick="switchSidebarView('profile')">Profile</div>
+                <div id="tab-nav-settings" class="nav-tab" onclick="switchSidebarView('settings')">Settings</div>
+            </nav>
+        </aside>
+        
+        <main class="main-chat">
+            <div class="chat-header">
+                <span id="chat-header-title"># general</span>
+                <button id="invite-header-btn" class="btn-invite" style="display: none;">
+                    Invite Code 🔗
+                </button>
+            </div>
+            <div id="messages-log" class="messages-log"></div>
+            
+            <div class="input-area">
+                <div id="attachment-preview-box" class="attachment-preview-box">
+                    <div class="preview-details">
+                        <div id="preview-render-slot"></div>
+                        <span id="preview-file-name" style="font-size:0.85rem; color:var(--text-muted); word-break:break-all;"></span>
+                    </div>
+                    <button type="button" class="btn-clear-preview" onclick="window.clearPendingAttachment()">✕</button>
+                </div>
+
+                <div id="emoji-picker-panel" class="emoji-picker-container">
+                    <div class="emoji-picker-header">
+                        <span>Select Expressive Emojis</span>
+                        <span style="cursor:pointer; font-weight:bold;" onclick="window.closeEmojiPicker()">✕</span>
+                    </div>
+                    <div id="emoji-grid" class="emoji-grid-viewport"></div>
+                </div>
+
+                <form class="input-form" onsubmit="window.sendMessage(event)">
+                    <button type="button" class="btn-attachment-clip" onclick="document.getElementById('chat-file-uploader').click()">📎</button>
+                    <input type="file" id="chat-file-uploader" style="display: none;" onchange="window.handleChatFileUpload(event)">
+                    
+                    <input type="text" id="message-input" placeholder="Type a message to general channel..." autocomplete="off">
+                    
+                    <button type="button" class="btn-attachment-clip" onclick="window.toggleEmojiPicker()">😀</button>
+                    <button type="submit" class="btn-primary" style="width:auto; margin:0; padding: 0 24px;">Send</button>
+                </form>
+            </div>
+        </main>
+    </div>
+
+    <div id="chat-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-card">
+            <h3>Manage Communication Pipelines</h3>
+            <div class="modal-tabs">
+                <button id="tab-dm" class="tab-btn active" onclick="switchModalTab('dm')">Direct Message</button>
+                <button id="tab-group" class="tab-btn" onclick="switchModalTab('group')">Create Group</button>
+                <button id="tab-join" class="tab-btn" onclick="switchModalTab('join')">Join Group</button>
+            </div>
+            <div class="form-group" style="margin-top: 15px;">
+                <label id="modal-input-label" for="modal-input">Recipient's Username</label>
+                <input type="text" id="modal-input" placeholder="e.g. @alex">
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" onclick="closeModal()">Cancel</button>
+                <button id="modal-submit-btn" class="btn-primary" style="margin-top: 0; padding: 10px 20px; width: auto;" onclick="createNewChat()">Create</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="share-invite-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-card">
+            <h3>Pipeline Invite Token Details</h3>
+            <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 6px;">
+                Provide this secure token index key to other peers to index them directly inside <span id="share-modal-room-name"></span>.
+            </p>
+            <div id="share-modal-token-pill" class="invite-token-pill">TOKEN_PLACEHOLDER</div>
+            
+            <div class="share-actions-grid">
+                <button class="btn-share-grid-item" onclick="window.copyInviteTokenFromModal()">
+                    <span style="font-size:1.3rem;">📋</span> Copy Key
+                </button>
+                <button class="btn-share-grid-item" onclick="window.shareInviteNativeSystem()">
+                    <span style="font-size:1.3rem;">📤</span> System Share
+                </button>
+                <button class="btn-share-grid-item" onclick="window.sendInviteEmail()">
+                    <span style="font-size:1.3rem;">✉️</span> Email Peer
+                </button>
+            </div>
+            <div class="modal-actions" style="margin-top:20px;">
+                <button class="btn-secondary" onclick="window.closeInviteModal()" style="width:100%;">Close Panel</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="trust-link-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-card" style="max-width: 450px;">
+            <h3 style="color: #ff3b30;">External Link Warning ⚠️</h3>
+            <p style="font-size: 0.95rem; margin-top: 12px; color: var(--text-main); line-height: 1.4;">
+                Are you sure you trust the user who sent this link? Unverified destinations could contain phishing threats or malicious tracking objects.
+            </p>
+            <div style="background: var(--input-bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px; font-size: 0.85rem; margin-top: 12px; word-break: break-all; color: var(--text-muted);" id="trust-modal-target-url">
+                http://example.com
+            </div>
+            <div class="modal-actions" style="margin-top: 20px;">
+                <button class="btn-secondary" onclick="closeTrustModal()">Cancel</button>
+                <button id="trust-modal-continue-btn" class="btn-primary" style="margin-top:0; width:auto; padding: 10px 24px;">
+                    Continue (5)
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        window.isSignUpMode = false;
+        window.currentModalTab = 'dm';
+        
+        let pendingTargetUrl = "";
+        let interceptTimer = null;
+        let activeModalInviteToken = "";
+        let activeModalRoomName = "";
+
+        // Standard expressive emoji character array matrix
+        const emojiSet = [
+            '😀','😃','😄','😁','😆','😅','😂','🤣','😊','😇','🙂','🙃','😉','😌','😍','🥰','😘','😗',
+            '😙','😚','😋','😛','😝','😜','🤪','🤨','🧐','🤓','😎','🤩','🥳','😏','😒','😞','😔','😟',
+            '😕','🙁','☹️','😣','😖','😫','😩','🥺','😢','😭','😤','😠','😡','🤬','🤯','😳','🥵','🥶',
+            '😱','😨','😰','😥','😓','🤗','🤔','🤭','🤫','🤥','😶','😐','😑','😬','🙄','😯','😦','😧',
+            '😮','😲','🥱','😴','🤤','😪','😵','🤐','🥴','🤢','🤮','🤧','😷','🤒','🤕','🤑','🤠','😈'
+        ];
+
+        // Initialize Emoji Elements
+        document.addEventListener("DOMContentLoaded", () => {
+            const grid = document.getElementById('emoji-grid');
+            emojiSet.forEach(emoji => {
+                const span = document.createElement('span');
+                span.innerText = emoji;
+                span.onclick = () => {
+                    const input = document.getElementById('message-input');
+                    input.value += emoji;
+                    input.focus();
+                };
+                grid.appendChild(span);
+            });
+            // Initial load of empty/loaded friends placeholder layout array
+            renderFriendsList();
+        });
+
+        window.toggleEmojiPicker = function() {
+            const el = document.getElementById('emoji-picker-panel');
+            el.style.display = (el.style.display === 'flex') ? 'none' : 'flex';
+        };
+
+        window.closeEmojiPicker = function() {
+            document.getElementById('emoji-picker-panel').style.display = 'none';
+        };
+
+        // Advanced Invite Dialog Modals System
+        window.openInviteModal = function(token, roomName) {
+            activeModalInviteToken = token;
+            activeModalRoomName = roomName;
+            document.getElementById('share-modal-room-name').innerText = `#${roomName}`;
+            document.getElementById('share-modal-token-pill').innerText = token;
+            document.getElementById('share-invite-modal').style.display = 'flex';
+        };
+
+        window.closeInviteModal = function() {
+            document.getElementById('share-invite-modal').style.display = 'none';
+        };
+
+        window.copyInviteTokenFromModal = function() {
+            navigator.clipboard.writeText(activeModalInviteToken).then(() => {
+                alert("Room connection token copied directly to clipboard!");
+            }).catch(() => {
+                alert(`Invite Token string context: ${activeModalInviteToken}`);
+            });
+        };
+
+        window.shareInviteNativeSystem = function() {
+            if (navigator.share) {
+                navigator.share({
+                    title: `Join our HubPipe channel Pipeline`,
+                    text: `Connect with me on HubPipe inside the conversation room pipeline channel context token structure: ${activeModalInviteToken}`,
+                    url: window.location.href
+                }).catch(err => console.log('System share dismissed:', err));
+            } else {
+                alert("Native Device Web Share API is not supported on this device/browser framework. Clipboard backup fallback executed.");
+                window.copyInviteTokenFromModal();
+            }
+        };
+
+        window.sendInviteEmail = function() {
+            const mailtoUri = `mailto:?subject=${encodeURIComponent("HubPipe Communication Chat Pipeline Invitation")}&body=${encodeURIComponent("Hello!\n\nJoin my private communication channel on HubPipe!\n\nRoom Name: #" + activeModalRoomName + "\nSecure Room Pipeline Access Token: " + activeModalInviteToken + "\n\nSee you there!")}`;
+            window.location.href = mailtoUri;
+        };
+
+        window.triggerLinkIntercept = function(url) {
+            pendingTargetUrl = url;
+            document.getElementById('trust-modal-target-url').innerText = url;
+            
+            const continueBtn = document.getElementById('trust-modal-continue-btn');
+            continueBtn.classList.add('btn-disabled-counter');
+            continueBtn.disabled = true;
+
+            document.getElementById('trust-link-modal').style.display = 'flex';
+
+            let countdown = 5;
+            continueBtn.innerText = `Continue (${countdown})`;
+
+            clearInterval(interceptTimer);
+            interceptTimer = setInterval(() => {
+                countdown--;
+                if (countdown <= 0) {
+                    clearInterval(interceptTimer);
+                    continueBtn.classList.remove('btn-disabled-counter');
+                    continueBtn.disabled = false;
+                    continueBtn.innerText = "Continue";
+                    continueBtn.onclick = () => {
+                        window.open(pendingTargetUrl, '_blank', 'noopener,noreferrer');
+                        closeTrustModal();
+                    };
+                } else {
+                    continueBtn.innerText = `Continue (${countdown})`;
+                }
+            }, 1000);
+        };
+
+        function closeTrustModal() {
+            clearInterval(interceptTimer);
+            document.getElementById('trust-link-modal').style.display = 'none';
+        }
+
+        function toggleMode(event) {
+            event.preventDefault();
+            window.isSignUpMode = !window.isSignUpMode;
+            const submitBtn = document.getElementById('submit-btn');
+            const switchText = document.getElementById('switch-text');
+            const switchLink = document.getElementById('switch-link');
+            const authForm = document.getElementById('auth-form');
+            authForm.reset();
+
+            if (window.isSignUpMode) {
+                submitBtn.innerText = 'Create Account';
+                switchText.innerText = 'Already have an account?';
+                switchLink.innerText = 'Sign In';
+            } else {
+                submitBtn.innerText = 'Sign In';
+                switchText.innerText = "Don't have an account?";
+                switchLink.innerText = 'Sign Up';
+            }
+        }
+
+        function switchSidebarView(targetPanel) {
+            document.querySelectorAll('.view-panel').forEach(el => el.classList.remove('active-view'));
+            document.querySelectorAll('.nav-tab').forEach(el => el.classList.remove('active-tab'));
+            
+            document.getElementById(`panel-${targetPanel}`).classList.add('active-view');
+            document.getElementById(`tab-nav-${targetPanel}`).classList.add('active-tab');
+
+            const actionBtn = document.getElementById('sidebar-action-btn');
+            const headerTitle = document.getElementById('panel-title-text');
+
+            if(targetPanel === 'chats') {
+                headerTitle.innerText = "Pipelines";
+                actionBtn.style.display = "flex";
+            } else {
+                headerTitle.innerText = targetPanel.charAt(0).toUpperCase() + targetPanel.slice(1);
+                actionBtn.style.display = "none";
+            }
+
+            // Explicitly force a UI render update on friends viewing panel trigger 
+            if(targetPanel === 'friends') {
+                renderFriendsList();
+            }
+        }
+
+        function toggleAppTheme() {
+            const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+            const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', nextTheme);
+        }
+
+        function processLocalImageFile(event) {
+            const file = event.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    document.getElementById('profile-pfp-preview').src = e.target.result;
+                };
+                reader.readAsDataURL(file);
+            }
+        }
+
+        function searchFriendsHandler(event) {
+            if(event.key === 'Enter') {
+                let query = event.target.value.trim();
+                if(!query) return;
+
+                if (!query.startsWith('@')) {
+                    query = '@' + query;
+                }
+
+                if(!window.friendsList.includes(query)) {
+                    window.friendsList.push(query);
+                    alert(`Added ${query} to friends list!`);
+                }
+                event.target.value = '';
+                renderFriendsList();
+            }
+        }
+
+        function renderFriendsList() {
+            const container = document.getElementById('friends-list-container');
+            if(!container) return;
+
+            if(window.friendsList.length === 0) {
+                container.innerHTML = `
+                    <div style="padding: 20px 10px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; background: var(--panel-bg);">
+                        <p style="font-size:0.85rem; color:var(--text-muted); line-height: 1.4;">No pipeline connections established yet.</p>
+                        <p style="font-size:0.75rem; color:var(--accent-orange); margin-top: 4px;">Use the entry slot field above to track your peers.</p>
+                    </div>
+                `;
+                return;
+            }
+            
+            container.innerHTML = '';
+            window.friendsList.forEach(friend => {
+                const row = document.createElement('div');
+                row.className = 'friend-row';
+                row.style.cursor = "pointer";
+                row.onclick = () => {
+                    window.currentModalTab = 'dm';
+                    document.getElementById('modal-input').value = friend;
+                    window.createNewChat();
+                };
+                row.innerHTML = `
+                    <img class="friend-avatar" src="https://api.dicebear.com/7.x/bottts/svg?seed=${friend.replace('@', '')}">
+                    <div style="flex-grow: 1;">
+                        <div style="font-weight:600; font-size:0.95rem; color: var(--text-main);">${friend}</div>
+                        <div style="font-size:0.75rem; color:var(--accent-orange);">Open Pipeline DM Channel</div>
+                    </div>
+                    <span style="font-size: 0.85rem; padding-right: 4px;">💬</span>
+                `;
+                container.appendChild(row);
+            });
+        }
+
+        function openModal() { document.getElementById('chat-modal').style.display = 'flex'; switchModalTab('dm'); }
+        function closeModal() { document.getElementById('chat-modal').style.display = 'none'; document.getElementById('modal-input').value = ''; }
+        
+        function switchModalTab(type) {
+            window.currentModalTab = type;
+            const dmTab = document.getElementById('tab-dm');
+            const groupTab = document.getElementById('tab-group');
+            const joinTab = document.getElementById('tab-join');
+            const label = document.getElementById('modal-input-label');
+            const input = document.getElementById('modal-input');
+            const submitBtn = document.getElementById('modal-submit-btn');
+
+            // Reset tab highlights
+            dmTab.classList.remove('active');
+            groupTab.classList.remove('active');
+            joinTab.classList.remove('active');
+
+            if (type === 'dm') {
+                dmTab.classList.add('active');
+                label.innerText = "Recipient's Username";
+                input.placeholder = "e.g. @alex";
+                submitBtn.innerText = "Create";
+            } else if (type === 'group') {
+                groupTab.classList.add('active');
+                label.innerText = "Group Chat Name";
+                input.placeholder = "e.g. Dev Team";
+                submitBtn.innerText = "Create";
+            } else if (type === 'join') {
+                joinTab.classList.add('active');
+                label.innerText = "Pipeline Invite Code Token";
+                input.placeholder = "e.g. observable-group-dev-team";
+                submitBtn.innerText = "Join Pipeline";
+            }
+        }
+    </script>
+</body>
+</html>

@@ -4,1005 +4,919 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>HubPipe</title>
-    
-    <link rel="icon" type="image/png" href="/Images/favicon/favicon-96x96.png" sizes="96x96" />
-    <link rel="icon" type="image/svg+xml" href="/Images/favicon/favicon.svg" />
-    <link rel="shortcut icon" href="/Images/favicon/favicon.ico" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/Images/favicon/apple-touch-icon.png" />
-    <meta name="apple-mobile-web-app-title" content="HubPipe" />
-    <link rel="manifest" href="/Images/favicon/site.webmanifest" />
-
+    <link rel="stylesheet" href="style.css">
     <script src="https://cdn.scaledrone.com/scaledrone.min.js"></script>
-    
-    <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js";
-        import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-analytics.js";
-        import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, deleteUser, updateProfile } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-auth.js";
-
-        const firebaseConfig = {
-            apiKey: "AIzaSyB66qIHfSITp8FhmE_F5mvYlrZ2fetzLwk",
-            authDomain: "hubpipe-84e1d.firebaseapp.com",
-            projectId: "hubpipe-84e1d",
-            storageBucket: "hubpipe-84e1d.firebasestorage.app",
-            messagingSenderId: "216900174133",
-            appId: "1:216900174133:web:a5dcc64db9d7cf676f0c7c",
-            measurementId: "G-X6CMEXN4H0"
-        };
-
-        const app = initializeApp(firebaseConfig);
-        const analytics = getAnalytics(app);
-        const auth = getAuth(app);
-
-        let drone = null;
-        let room = null;
-        window.currentUser = null;
-        window.pendingAttachment = null; 
-
-        window.activeRooms = [{ id: 'observable-general', name: 'general', type: 'group' }];
-        window.currentRoomId = 'observable-general';
-        window.friendsList = [];
-
-        window.handleAuth = function(event) {
-            event.preventDefault();
-            const email = document.getElementById('email').value;
-            const password = document.getElementById('password').value;
-
-            let baseUsername = email.split('@')[0];
-            if (!baseUsername.startsWith('@')) {
-                baseUsername = '@' + baseUsername;
-            }
-
-            if (window.isSignUpMode) {
-                createUserWithEmailAndPassword(auth, email, password)
-                    .then((userCredential) => {
-                        updateProfile(userCredential.user, {
-                            displayName: baseUsername,
-                            photoURL: "https://api.dicebear.com/7.x/bottts/svg?seed=" + baseUsername.replace('@', '')
-                        }).then(() => {
-                            const initialData = {
-                                name: baseUsername,
-                                pfp: "https://api.dicebear.com/7.x/bottts/svg?seed=" + baseUsername.replace('@', ''),
-                                bio: "Hello! I am new to HubPipe."
-                            };
-                            localStorage.setItem(`hubpipe_user_${userCredential.user.uid}`, JSON.stringify(initialData));
-
-                            alert("Account created successfully! Now you can sign in.");
-                            document.getElementById('switch-link').click();
-                        });
-                    })
-                    .catch((err) => alert(err.message));
-            } else {
-                signInWithEmailAndPassword(auth, email, password)
-                    .then((userCredential) => {
-                        const uid = userCredential.user.uid;
-                        let savedProfile = localStorage.getItem(`hubpipe_user_${uid}`);
-                        if (savedProfile) {
-                            savedProfile = JSON.parse(savedProfile);
-                        } else {
-                            savedProfile = {
-                                name: userCredential.user.displayName || baseUsername,
-                                pfp: userCredential.user.photoURL || "https://api.dicebear.com/7.x/bottts/svg?seed=default",
-                                bio: "Hello! I am new to HubPipe."
-                            };
-                            localStorage.setItem(`hubpipe_user_${uid}`, JSON.stringify(savedProfile));
-                        }
-
-                        window.currentUser = {
-                            uid: uid,
-                            name: savedProfile.name,
-                            pfp: savedProfile.pfp,
-                            bio: savedProfile.bio
-                        };
-                        
-                        document.getElementById('auth-screen').style.display = 'none';
-                        document.getElementById('chat-screen').style.display = 'flex';
-                        
-                        document.getElementById('profile-username-input').value = window.currentUser.name;
-                        document.getElementById('profile-pfp-preview').src = window.currentUser.pfp;
-                        document.getElementById('profile-bio-input').value = window.currentUser.bio;
-
-                        initScaleDrone(window.currentUser.name);
-                    })
-                    .catch((err) => alert(err.message));
-            }
-        };
-
-        function initScaleDrone(username) {
-            const safeSelfName = username.toLowerCase().replace(/[^a-z0-9]/g, '');
-            drone = new ScaleDrone('XIPWg3VjezdtvgAk', { data: { name: username } });
-
-            drone.on('open', error => {
-                if (error) return console.error(error);
-                window.renderRoomsList();
-                room = drone.subscribe(window.currentRoomId);
-                setupRoomListeners(room);
-
-                // Personal Inbound channel for background discovery of incoming DMs
-                const inboundRoomId = `observable-user-${safeSelfName}`;
-                const personalInboundRoom = drone.subscribe(inboundRoomId);
-                personalInboundRoom.on('data', (messagePayload, member) => {
-                    if (member.id === drone.clientId) return;
-                    const senderName = member.authData ? member.authData.name : "Guest";
-                    const targetDmRoomId = `observable-dm-${[window.currentUser.name, senderName].sort().join('-')}`;
-                    if (!window.activeRooms.some(r => r.id === targetDmRoomId)) {
-                        window.activeRooms.push({ id: targetDmRoomId, name: senderName, type: 'dm' });
-                        window.renderRoomsList();
-                    }
-                });
-            });
-        }
-
-        function parseMessageContent(payload) {
-            if (payload.type === 'file') {
-                if (payload.mime && payload.mime.startsWith('image/')) {
-                    return `<img src="${payload.data}" class="chat-shared-media" alt="shared image">`;
-                } else if (payload.mime && payload.mime.startsWith('video/')) {
-                    return `<video src="${payload.data}" class="chat-shared-media" controls></video>`;
-                } else {
-                    return `<a href="${payload.data}" download="${payload.name}" class="file-download-link">📁 Download File: ${payload.name}</a>`;
-                }
-            }
-            
-            if (payload.text) {
-                const urlRegex = /(https?:\/\/[^\s]+)/g;
-                return payload.text.replace(urlRegex, function(url) {
-                    return `<span class="intercepted-link" onclick="window.triggerLinkIntercept('${url}')">${url}</span>`;
-                });
-            }
-            return "";
-        }
-
-        function setupRoomListeners(roomInstance) {
-            roomInstance.on('data', (messagePayload, member) => {
-                const messageContainer = document.getElementById('messages-log');
-                const isMe = member.id === drone.clientId;
-                const msgEl = document.createElement('div');
-                msgEl.classList.add('message-row');
-                if (isMe) msgEl.classList.add('me');
-
-                const cleanHTML = parseMessageContent(messagePayload);
-                const senderName = member.authData ? member.authData.name : "Guest";
-
-                msgEl.innerHTML = `
-                    <div class="message-bubble">
-                        <div class="msg-author">${senderName}</div>
-                        <div class="msg-text">${cleanHTML}</div>
-                    </div>
-                `;
-                messageContainer.appendChild(msgEl);
-                messageContainer.scrollTop = messageContainer.scrollHeight; 
-            });
-        }
-
-        window.switchRoom = function(roomId) {
-            if (window.currentRoomId === roomId) return;
-            document.getElementById('messages-log').innerHTML = '';
-            if (room) room.unsubscribe();
-
-            window.currentRoomId = roomId;
-            window.renderRoomsList();
-            window.clearPendingAttachment();
-            window.closeEmojiPicker();
-            
-            const targetRoom = window.activeRooms.find(r => r.id === roomId);
-            const headerElement = document.getElementById('chat-header-title');
-            const inviteBtn = document.getElementById('invite-header-btn');
-            
-            if (targetRoom) {
-                headerElement.innerText = (targetRoom.type === 'dm' ? '' : '# ') + targetRoom.name;
-                document.getElementById('message-input').placeholder = `Type a message to ${targetRoom.name}...`;
-
-                if(targetRoom.type === 'group') {
-                    inviteBtn.style.display = 'flex';
-                    inviteBtn.setAttribute('onclick', `window.openInviteModal('${targetRoom.id}', '${targetRoom.name}')`);
-                } else {
-                    inviteBtn.style.display = 'none';
-                }
-            }
-
-            room = drone.subscribe(roomId);
-            setupRoomListeners(room);
-        };
-
-        window.renderRoomsList = function() {
-            const listContainer = document.getElementById('rooms-list');
-            listContainer.innerHTML = '';
-            window.activeRooms.forEach(roomItem => {
-                const item = document.createElement('div');
-                item.classList.add('channel-item');
-                if (roomItem.id === window.currentRoomId) item.classList.add('active');
-                
-                item.innerHTML = `
-                    <span>${(roomItem.type === 'dm' ? '' : '# ') + roomItem.name}</span>
-                    <button class="delete-room-btn" onclick="window.deleteChatRoom(event, '${roomItem.id}')">🗑️</button>
-                `;
-                item.onclick = () => window.switchRoom(roomItem.id);
-                listContainer.appendChild(item);
-            });
-        };
-
-        window.deleteChatRoom = function(event, roomId) {
-            event.stopPropagation(); 
-            if (confirm("Are you sure you want to delete this chat conversation pipeline?")) {
-                window.activeRooms = window.activeRooms.filter(r => r.id !== roomId);
-                
-                if (window.currentRoomId === roomId) {
-                    if (window.activeRooms.length > 0) {
-                        window.switchRoom(window.activeRooms[0].id);
-                    } else {
-                        document.getElementById('messages-log').innerHTML = '';
-                        document.getElementById('chat-header-title').innerText = "No Pipelines Active";
-                        if (room) room.unsubscribe();
-                    }
-                } else {
-                    window.renderRoomsList();
-                }
-            }
-        };
-
-        window.sendMessage = function(event) {
-            event.preventDefault();
-            const input = document.getElementById('message-input');
-            const text = input.value.trim();
-            
-            if (!room) return;
-
-            let payload = {};
-            if (window.pendingAttachment) {
-                payload = {
-                    type: 'file',
-                    data: window.pendingAttachment.data,
-                    name: window.pendingAttachment.name,
-                    mime: window.pendingAttachment.mime
-                };
-                window.clearPendingAttachment();
-            } else if (text) {
-                payload = { type: 'text', text: text };
-                input.value = '';
-            } else {
-                return;
-            }
-
-            drone.publish({
-                room: window.currentRoomId,
-                message: payload
-            });
-
-            const targetRoom = window.activeRooms.find(r => r.id === window.currentRoomId);
-            if (targetRoom && targetRoom.type === 'dm') {
-                const recipientSafeName = targetRoom.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-                drone.publish({
-                    room: `observable-user-${recipientSafeName}`,
-                    message: payload
-                });
-            }
-            window.closeEmojiPicker();
-        };
-
-        window.handleChatFileUpload = function(event) {
-            const file = event.target.files[0];
-            if (!file || !room) return;
-
-            const reader = new FileReader();
-            reader.onload = function(e) {
-                window.pendingAttachment = {
-                    data: e.target.result,
-                    name: file.name,
-                    mime: file.type
-                };
-                
-                const container = document.getElementById('attachment-preview-box');
-                container.style.display = "flex";
-                
-                if (file.type.startsWith('image/')) {
-                    document.getElementById('preview-render-slot').innerHTML = `<img src="${e.target.result}" style="max-height:60px; border-radius:4px;">`;
-                } else if (file.type.startsWith('video/')) {
-                    document.getElementById('preview-render-slot').innerHTML = `<span style="font-size:1.5rem;">🎥</span>`;
-                } else {
-                    document.getElementById('preview-render-slot').innerHTML = `<span style="font-size:1.5rem;">📁</span>`;
-                }
-                document.getElementById('preview-file-name').innerText = file.name;
-            };
-            reader.readAsDataURL(file);
-            event.target.value = '';
-        };
-
-        window.clearPendingAttachment = function() {
-            window.pendingAttachment = null;
-            document.getElementById('attachment-preview-box').style.display = "none";
-            document.getElementById('preview-render-slot').innerHTML = "";
-            document.getElementById('preview-file-name').innerText = "";
-        };
-
-        window.createNewChat = function() {
-            let inputVal = document.getElementById('modal-input').value.trim();
-            if (!inputVal) return;
-
-            let roomId = '';
-            let roomName = inputVal;
-
-            if (window.currentModalTab === 'dm') {
-                if (!inputVal.startsWith('@')) {
-                    inputVal = '@' + inputVal;
-                }
-                roomName = inputVal;
-                roomId = `observable-dm-${[window.currentUser.name, inputVal].sort().join('-')}`;
-            } else if (window.currentModalTab === 'group') {
-                roomName = inputVal;
-                roomId = `observable-group-${inputVal.toLowerCase().replace(/\s+/g, '-')}`;
-            } else if (window.currentModalTab === 'join') {
-                // Joining using an invite code token directly
-                roomId = inputVal;
-                if (!roomId.startsWith('observable-')) {
-                    alert("Invalid pipeline invite code formatting.");
-                    return;
-                }
-                // Determine a friendly display name from the token layout
-                roomName = roomId.replace('observable-group-', '').replace('observable-', '');
-            }
-
-            if (!window.activeRooms.some(r => r.id === roomId)) {
-                window.activeRooms.push({ id: roomId, name: roomName, type: window.currentModalTab === 'dm' ? 'dm' : 'group' });
-            }
-            window.closeModal();
-            window.switchRoom(roomId);
-        };
-
-        window.saveProfileChanges = function() {
-            let newName = document.getElementById('profile-username-input').value.trim();
-            const currentImgSrc = document.getElementById('profile-pfp-preview').src;
-            const newBio = document.getElementById('profile-bio-input').value.trim();
-
-            if (newName && !newName.startsWith('@')) {
-                newName = '@' + newName;
-                document.getElementById('profile-username-input').value = newName;
-            }
-
-            if(auth.currentUser) {
-                const firebasePhotoUrl = currentImgSrc.startsWith('data:') 
-                    ? "https://api.dicebear.com/7.x/bottts/svg?seed=" + (newName || auth.currentUser.uid).replace('@', '')
-                    : currentImgSrc;
-
-                updateProfile(auth.currentUser, { 
-                    displayName: newName || auth.currentUser.displayName,
-                    photoURL: firebasePhotoUrl 
-                }).then(() => {
-                    window.currentUser.name = newName || window.currentUser.name;
-                    window.currentUser.pfp = currentImgSrc;
-                    window.currentUser.bio = newBio;
-
-                    const updatePackage = {
-                        name: window.currentUser.name,
-                        pfp: window.currentUser.pfp,
-                        bio: window.currentUser.bio
-                    };
-                    localStorage.setItem(`hubpipe_user_${auth.currentUser.uid}`, JSON.stringify(updatePackage));
-                    
-                    alert("Profile settings completely saved!");
-                }).catch(err => alert(err.message));
-            }
-        };
-
-        window.logOutApp = function() {
-            signOut(auth).then(() => {
-                location.reload();
-            });
-        };
-
-        window.deleteAccountApp = function() {
-            if(confirm("Are you absolutely sure you want to delete your HubPipe Account? This cannot be undone.")) {
-                if(auth.currentUser) {
-                    const uid = auth.currentUser.uid;
-                    deleteUser(auth.currentUser).then(() => {
-                        localStorage.removeItem(`hubpipe_user_${uid}`);
-                        alert("Account completely deleted.");
-                        location.reload();
-                    }).catch(err => alert("Please re-authenticate or log back in before deleting safety profiles: " + err.message));
-                }
-            }
-        };
-    </script>
-
-    <style>
-        :root, [data-theme="dark"] {
-            --bg-dark: #0f0f11;
-            --panel-bg: #16161a;
-            --chat-bg: #1a1a20;
-            --text-main: #ffffff;
-            --text-muted: #8e8e93;
-            --accent-orange: #ff6b00;
-            --accent-hover: #e05e00;
-            --input-bg: #24242b;
-            --border: #2a2a32;
-        }
-        [data-theme="light"] {
-            --bg-dark: #f0f2f5;
-            --panel-bg: #ffffff;
-            --chat-bg: #f8f9fa;
-            --text-main: #1c1c1e;
-            --text-muted: #6e6e73;
-            --accent-orange: #ff6b00;
-            --accent-hover: #e05e00;
-            --input-bg: #f2f2f7;
-            --border: #e5e5ea;
-        }
-
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
-        body { background-color: var(--bg-dark); color: var(--text-main); min-height: 100vh; display: flex; justify-content: center; align-items: center; overflow: hidden; }
-
-        /* AUTH LAYOUT */
-        .auth-container { background-color: var(--panel-bg); border: 1px solid var(--border); border-radius: 16px; width: 100%; max-width: 400px; padding: 40px 30px; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }
-        .brand { text-align: center; margin-bottom: 32px; }
-        .brand h1 { font-size: 2.2rem; font-weight: 700; }
-        .brand h1 span { color: var(--accent-orange); }
-        .brand p { color: var(--text-muted); font-size: 0.9rem; margin-top: 4px; }
-        .form-group { margin-bottom: 20px; display: flex; flex-direction: column; gap: 8px; }
-        .form-group label { font-size: 0.8rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
-        .form-group input, .form-group select, .form-group textarea { background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); padding: 14px; border-radius: 8px; font-size: 1rem; outline: none; resize: none; }
-        .btn-primary { background-color: var(--accent-orange); color: #fff; border: none; padding: 14px; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; width: 100%; transition: 0.2s; }
-        .btn-primary:hover { background-color: var(--accent-hover); }
-        .switch-mode { text-align: center; margin-top: 24px; font-size: 0.9rem; color: var(--text-muted); }
-        .switch-mode a { color: var(--accent-orange); text-decoration: none; font-weight: 600; }
-
-        /* CHAT WORKSPACE CONTAINER */
-        .chat-container { display: none; width: 100vw; height: 100vh; background-color: var(--chat-bg); }
-        .sidebar { width: 320px; background-color: var(--panel-bg); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
-        .sidebar-header { display: flex; justify-content: space-between; align-items: center; padding: 20px; border-bottom: 1px solid var(--border); }
-        .sidebar-header h2 { font-size: 1.3rem; }
-        .sidebar-header h2 span { color: var(--accent-orange); }
-        
-        .sidebar-content-view { flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; }
-        .view-panel { display: none; padding: 20px; flex-direction: column; gap: 15px; }
-        .view-panel.active-view { display: flex; }
-
-        /* NAVIGATION BAR */
-        .bottom-nav { display: flex; border-top: 1px solid var(--border); background-color: var(--panel-bg); }
-        .nav-tab { flex: 1; text-align: center; padding: 15px 0; cursor: pointer; color: var(--text-muted); font-size: 0.85rem; font-weight: 600; transition: 0.2s; }
-        .nav-tab.active-tab { color: var(--accent-orange); background: rgba(255, 107, 0, 0.05); }
-
-        .channel-item { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-left: 3px solid transparent; border-radius: 4px; cursor: pointer; transition: 0.2s; }
-        .channel-item.active { background-color: rgba(255, 107, 0, 0.1); border-left-color: var(--accent-orange); font-weight: 600; }
-        .delete-room-btn { background: none; border: none; font-size: 0.9rem; cursor: pointer; opacity: 0; transition: opacity 0.2s; padding: 2px 6px; border-radius: 4px; }
-        .channel-item:hover .delete-room-btn { opacity: 0.6; }
-        .delete-room-btn:hover { opacity: 1 !important; background: rgba(255, 59, 48, 0.2); }
-
-        .friend-row { display: flex; align-items: center; gap: 12px; background: var(--input-bg); padding: 10px; border-radius: 8px; margin-bottom: 8px; transition: 0.2s; }
-        .friend-row:hover { background: rgba(255, 107, 0, 0.05); border: 1px solid rgba(255, 107, 0, 0.2); }
-        .friend-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: #444; }
-
-        /* PROFILE INTERFACES */
-        .pfp-upload-container { display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative; margin-bottom: 15px; cursor: pointer; }
-        .pfp-overlay-label { margin-top: 6px; font-size: 0.8rem; color: var(--accent-orange); font-weight: 600; border-bottom: 1px dashed var(--accent-orange); }
-
-        /* CHAT CHANNELS DISPLAY & INLINE MEDIA */
-        .main-chat { flex-grow: 1; display: flex; flex-direction: column; height: 100%; position: relative; }
-        .chat-header { padding: 20px; background-color: var(--panel-bg); border-bottom: 1px solid var(--border); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
-        .btn-invite { background: rgba(255,107,0,0.1); border: 1px solid var(--accent-orange); color: var(--accent-orange); font-size: 0.8rem; font-weight: 600; padding: 6px 12px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
-        .btn-invite:hover { background: var(--accent-orange); color: white; }
-        
-        .messages-log { flex-grow: 1; padding: 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
-        .message-row { display: flex; width: 100%; }
-        .message-row.me { justify-content: flex-end; }
-        .message-bubble { max-width: 60%; background-color: var(--panel-bg); border: 1px solid var(--border); padding: 12px 16px; border-radius: 12px; border-top-left-radius: 2px; overflow-wrap: break-word; word-break: break-all; }
-        .message-row.me .message-bubble { background-color: var(--accent-orange); border: none; border-top-left-radius: 12px; border-top-right-radius: 2px; color: white;}
-        .msg-author { font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px; font-weight: 600; }
-        
-        .chat-shared-media { max-width: 100%; max-height: 250px; border-radius: 8px; margin-top: 5px; display: block; border: 1px solid var(--border); }
-        .file-download-link { display: inline-block; background: var(--input-bg); padding: 8px 12px; border-radius: 6px; color: var(--accent-orange); font-size: 0.9rem; text-decoration: none; margin-top: 5px; border: 1px solid var(--border); }
-        .intercepted-link { color: #007aff; text-decoration: underline; cursor: pointer; font-weight: 500; }
-        .message-row.me .intercepted-link { color: #ffffff; text-decoration: underline; }
-
-        /* MULTIMEDIA CONTROL INPUT PANELS */
-        .input-area { padding: 20px; background-color: var(--panel-bg); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 10px; position: relative; }
-        .input-form { display: flex; gap: 12px; align-items: center; }
-        .input-form input[type="text"] { flex-grow: 1; background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); padding: 14px 18px; border-radius: 8px; outline: none; }
-        .btn-attachment-clip { background: var(--input-bg); border: 1px solid var(--border); color: var(--text-muted); font-size: 1.2rem; width: 48px; height: 48px; border-radius: 8px; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: 0.2s; }
-        .btn-attachment-clip:hover { color: var(--accent-orange); border-color: var(--accent-orange); }
-
-        /* EMOJI SYSTEM DRAWER */
-        .emoji-picker-container { display: none; position: absolute; bottom: 85px; right: 20px; width: 300px; height: 220px; background: var(--panel-bg); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 99; flex-direction: column; overflow: hidden; }
-        .emoji-picker-header { display: flex; justify-content: space-between; align-items: center; padding: 10px; border-bottom: 1px solid var(--border); font-size: 0.8rem; color: var(--text-muted); }
-        .emoji-grid-viewport { flex-grow: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; padding: 10px; overflow-y: auto; text-align: center; }
-        .emoji-grid-viewport span { font-size: 1.4rem; cursor: pointer; transition: transform 0.1s; user-select: none; }
-        .emoji-grid-viewport span:hover { transform: scale(1.2); }
-
-        /* FILE ATTACHMENT PREVIEW TRAY */
-        .attachment-preview-box { display: none; background: var(--input-bg); border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; align-items: center; justify-content: space-between; gap: 12px; }
-        .preview-details { display: flex; align-items: center; gap: 12px; }
-        .btn-clear-preview { background: none; border: none; color: var(--text-muted); font-size: 1.1rem; cursor: pointer; padding: 4px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
-        .btn-clear-preview:hover { color: #ff3b30; background: rgba(255,59,48,0.1); }
-
-        /* SETTING BOXES */
-        .setting-section { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
-        .setting-section h4 { font-size: 0.9rem; color: var(--accent-orange); text-transform: uppercase; }
-        .setting-section p { font-size: 0.8rem; color: var(--text-muted); line-height: 1.3; }
-        .btn-danger { background-color: #ff3b30; color: white; border: none; padding: 10px; border-radius: 6px; cursor: pointer; font-weight: 600; margin-top: 5px; }
-
-        /* MODALS */
-        .modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.6); display: flex; justify-content: center; align-items: center; z-index: 1000; }
-        .modal-card { background: var(--panel-bg); border: 1px solid var(--border); padding: 30px; border-radius: 12px; width: 90%; max-width: 420px; }
-        .modal-tabs { display: flex; gap: 10px; margin-top: 15px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-        .tab-btn { background: none; border: none; color: var(--text-muted); padding: 6px 12px; cursor: pointer; font-size: 0.9rem; font-weight: 600; }
-        .tab-btn.active { color: var(--accent-orange); border-bottom: 2px solid var(--accent-orange); }
-        .modal-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
-        .btn-secondary { background: transparent; border: 1px solid var(--border); color: var(--text-main); padding: 10px 20px; border-radius: 8px; cursor: pointer; }
-        .btn-new-chat { background: var(--accent-orange); border: none; color: white; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.2rem; font-weight: bold; cursor: pointer; transition: 0.2s; }
-        
-        /* SHARE MODAL INVITATION BLOCKS */
-        .invite-token-pill { background-color: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); font-family: monospace; font-size: 1rem; padding: 12px; border-radius: 6px; text-align: center; font-weight: bold; margin: 15px 0; letter-spacing: 0.5px; word-break: break-all; }
-        .share-actions-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 15px; }
-        .btn-share-grid-item { background: var(--input-bg); border: 1px solid var(--border); color: var(--text-main); font-size: 0.8rem; font-weight: 600; padding: 12px 6px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; transition: 0.2s; }
-        .btn-share-grid-item:hover { border-color: var(--accent-orange); background: rgba(255,107,0,0.05); }
-
-        .btn-disabled-counter { background-color: var(--border) !important; color: var(--text-muted) !important; cursor: not-allowed !important; }
-    </style>
+    <link rel="icon" type="image/png" href="Assets/Images/Favicon/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="Assets/Images/Favicon/favicon.svg" />
+    <link rel="shortcut icon" href="Assets/Images/Favicon/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="Assets/Images/Favicon/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="HubPipe" />
+    <link rel="manifest" href="Assets/Images/Favicon/site.webmanifest" />
 </head>
 <body>
 
-    <div id="auth-screen" class="auth-container">
-        <div class="brand">
-            <h1>Hub<span>Pipe</span></h1>
-            <p>Connect instantly, seamlessly.</p>
-        </div>
-        <form id="auth-form" onsubmit="handleAuth(event)">
-            <div class="form-group">
-                <label for="email">Email Address</label>
-                <input type="email" id="email" placeholder="you@example.com" required>
+    <!-- ================= 1. LANDING / DOWNLOADS / REPORT SCREEN ================= -->
+    <div id="landing-screen" class="screen active">
+        <header class="top-nav">
+            <div class="brand-logo" onclick="showLandingTab('home')">
+                <img src="Assets/Images/logo-wordmark-light.png" alt="HubPipe" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                <span style="display:none; font-weight:800; color:var(--primary); font-size:22px;">HubPipe</span>
             </div>
-            <div class="form-group">
-                <label for="password">Password</label>
-                <input type="password" id="password" placeholder="••••••••" required>
-            </div>
-            <button type="submit" id="submit-btn" class="btn-primary">Sign In</button>
-        </form>
-        <div class="switch-mode">
-            <span id="switch-text">Don't have an account?</span> 
-            <a href="#" id="switch-link" onclick="toggleMode(event)">Sign Up</a>
-        </div>
-    </div>
-
-    <div id="chat-screen" class="chat-container">
-        <aside class="sidebar">
-            <div class="sidebar-header">
-                <h2 id="panel-title-text">Pipelines</h2>
-                <button id="sidebar-action-btn" class="btn-new-chat" onclick="openModal()">+</button>
-            </div>
-            
-            <div class="sidebar-content-view">
-                <div id="panel-chats" class="view-panel active-view">
-                    <div id="rooms-list" class="channels-list"></div>
-                </div>
-
-                <div id="panel-friends" class="view-panel">
-                    <div class="form-group">
-                        <label>Add Friend by Handle</label>
-                        <input type="text" id="friend-search" placeholder="Type name and press Enter..." onkeyup="searchFriendsHandler(event)">
-                    </div>
-                    <div style="margin-top: 10px; margin-bottom: 5px;">
-                        <span style="font-size:0.8rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px; font-weight:600;">My Friends</span>
-                    </div>
-                    <div id="friends-list-container" style="display:flex; flex-direction:column; gap:4px;">
-                        </div>
-                </div>
-
-                <div id="panel-profile" class="view-panel">
-                    <div class="pfp-upload-container" onclick="document.getElementById('pfp-file-input').click()">
-                        <img id="profile-pfp-preview" src="" class="friend-avatar" style="width:80px; height:80px; border:2px solid var(--accent-orange);">
-                        <span class="pfp-overlay-label">Upload Profile Pic</span>
-                        <input type="file" id="pfp-file-input" accept="image/*" style="display:none;" onchange="processLocalImageFile(event)">
-                    </div>
-                    <div class="form-group">
-                        <label>Display Identity Name</label>
-                        <input type="text" id="profile-username-input">
-                    </div>
-                    <div class="form-group">
-                        <label>Custom Bio</label>
-                        <textarea id="profile-bio-input" rows="3" placeholder="Tell others about yourself..."></textarea>
-                    </div>
-                    <button class="btn-primary" onclick="saveProfileChanges()">Save Changes</button>
-                </div>
-
-                <div id="panel-settings" class="view-panel">
-                    <div class="setting-section">
-                        <h4>Notifications</h4>
-                        <p>Manage alerts, client system sound configurations and system DND hour controls.</p>
-                    </div>
-                    <div class="setting-section">
-                        <h4>Privacy & Security</h4>
-                        <p>Adjust your last seen statuses, blacklists, or filter group space indexing permissions.</p>
-                    </div>
-                    <div class="setting-section">
-                        <h4>Appearance</h4>
-                        <p>Switch configuration themes instantly across core pipeline blocks.</p>
-                        <button class="btn-secondary" style="padding:6px; font-size:0.85rem;" onclick="toggleAppTheme()">Switch Theme Layout</button>
-                    </div>
-                    <div class="setting-section">
-                        <h4>Data & Storage</h4>
-                        <p>Control client automatic content array storage streams.</p>
-                    </div>
-                    
-                    <button class="btn-primary" style="margin-top:10px;" onclick="logOutApp()">Log Out Session</button>
-                    <button class="btn-danger" onclick="deleteAccountApp()">Delete Profile Account</button>
-                </div>
-            </div>
-
-            <nav class="bottom-nav">
-                <div id="tab-nav-chats" class="nav-tab active-tab" onclick="switchSidebarView('chats')">Chats</div>
-                <div id="tab-nav-friends" class="nav-tab" onclick="switchSidebarView('friends')">Friends</div>
-                <div id="tab-nav-profile" class="nav-tab" onclick="switchSidebarView('profile')">Profile</div>
-                <div id="tab-nav-settings" class="nav-tab" onclick="switchSidebarView('settings')">Settings</div>
+            <nav class="nav-links">
+                <button class="nav-btn" onclick="showLandingTab('report')">Report</button>
+                <button class="nav-btn" onclick="showLandingTab('downloads')">Downloads</button>
+                <button class="nav-btn" onclick="handleOpenInBrowser()">Open in Browser</button>
+                <button class="primary-btn" onclick="showLandingTab('downloads')">Download Now</button>
             </nav>
-        </aside>
-        
-        <main class="main-chat">
-            <div class="chat-header">
-                <span id="chat-header-title"># general</span>
-                <button id="invite-header-btn" class="btn-invite" style="display: none;">
-                    Invite Code 🔗
-                </button>
+        </header>
+
+        <!-- Home Tab -->
+        <main id="tab-home" class="landing-content active">
+            <div class="hero-container">
+                <div class="hero-illustration">
+                    <img src="Assets/Images/device.png" alt="HubPipe Devices" onerror="this.style.display='none';">
+                </div>
+                <div class="hero-card">
+                    <h1>HubPipe, Your Message, Your Privacy</h1>
+                    <p>HubPipe is an messaing app for mobiles and desktop</p>
+                    <div class="divider-line"></div>
+                    <div class="hero-actions">
+                        <button class="primary-btn" onclick="showLandingTab('downloads')">Downloads</button>
+                        <button class="secondary-btn" onclick="handleOpenInBrowser()">Open in Browser</button>
+                    </div>
+                    <div class="divider-line"></div>
+                </div>
             </div>
-            <div id="messages-log" class="messages-log"></div>
-            
-            <div class="input-area">
-                <div id="attachment-preview-box" class="attachment-preview-box">
-                    <div class="preview-details">
-                        <div id="preview-render-slot"></div>
-                        <span id="preview-file-name" style="font-size:0.85rem; color:var(--text-muted); word-break:break-all;"></span>
-                    </div>
-                    <button type="button" class="btn-clear-preview" onclick="window.clearPendingAttachment()">✕</button>
-                </div>
+        </main>
 
-                <div id="emoji-picker-panel" class="emoji-picker-container">
-                    <div class="emoji-picker-header">
-                        <span>Select Expressive Emojis</span>
-                        <span style="cursor:pointer; font-weight:bold;" onclick="window.closeEmojiPicker()">✕</span>
-                    </div>
-                    <div id="emoji-grid" class="emoji-grid-viewport"></div>
+        <!-- Downloads Tab -->
+        <main id="tab-downloads" class="landing-content">
+            <div class="hero-container">
+                <div class="hero-illustration">
+                    <img src="Assets/Images/device.png" alt="HubPipe Devices" onerror="this.style.display='none';">
                 </div>
+                <div class="hero-card">
+                    <h1 id="os-detect-title">Download HubPipe for your “OS NAME”</h1>
+                    <p>Don’t see your Opreating System Download? scroll down to find yours</p>
+                    <div class="divider-line"></div>
+                    <div class="hero-actions" style="flex-wrap: wrap;">
+                        <button class="primary-btn" id="os-download-btn" onclick="showCustomDialog('Download Queued', 'HubPipe installer queued for your device!')">Downloads for [OS NAME]</button>
+                        <button class="secondary-btn" id="pwa-install-btn" onclick="installWebApp()">Download HubPipe web as app</button>
+                    </div>
+                    <p class="firefox-note">Note: Firefox does not support downloading website as an app yet</p>
+                    <div class="divider-line"></div>
+                    <div style="margin-top: 10px;">
+                        <span class="text-link" style="font-size: 16px; font-weight: 600;" onclick="scrollToOsGrid()">Check Here to find your OS</span>
+                    </div>
+                </div>
+            </div>
 
-                <form class="input-form" onsubmit="window.sendMessage(event)">
-                    <button type="button" class="btn-attachment-clip" onclick="document.getElementById('chat-file-uploader').click()">📎</button>
-                    <input type="file" id="chat-file-uploader" style="display: none;" onchange="window.handleChatFileUpload(event)">
-                    
-                    <input type="text" id="message-input" placeholder="Type a message to general channel..." autocomplete="off">
-                    
-                    <button type="button" class="btn-attachment-clip" onclick="window.toggleEmojiPicker()">😀</button>
-                    <button type="submit" class="btn-primary" style="width:auto; margin:0; padding: 0 24px;">Send</button>
+            <div id="os-grid-section" style="max-width: 800px; width: 100%; margin: 40px auto; padding: 20px;">
+                <h3 style="color: var(--primary); margin-bottom: 16px; text-align: center;">All Available Operating Systems</h3>
+                <div class="os-grid">
+                    <div class="os-box">
+                        <h3>Windows</h3>
+                        <p>Windows 10 / 11 (64-bit)</p>
+                        <button class="primary-btn" onclick="showCustomDialog('Windows Download', 'Windows installer downloaded!')">Download Now</button>
+                    </div>
+                    <div class="os-box">
+                        <h3>macOS</h3>
+                        <p>Intel & Apple Silicon</p>
+                        <button class="primary-btn" onclick="showCustomDialog('macOS Download', 'macOS DMG downloaded!')">Download Now</button>
+                    </div>
+                    <div class="os-box">
+                        <h3>Android</h3>
+                        <p>Android 10+ APK</p>
+                        <button class="primary-btn" onclick="showCustomDialog('Android Download', 'Android APK downloaded!')">Download Now</button>
+                    </div>
+                    <div class="os-box">
+                        <h3>Linux</h3>
+                        <p>AppImage / .deb</p>
+                        <button class="primary-btn" onclick="showCustomDialog('Linux Download', 'Linux package downloaded!')">Download Now</button>
+                    </div>
+                </div>
+                <div style="margin-top: 24px; text-align: center;">
+                    <button class="secondary-btn" onclick="showLandingTab('home')">← Back to Home</button>
+                </div>
+            </div>
+        </main>
+
+        <!-- Report Tab -->
+        <main id="tab-report" class="landing-content">
+            <div class="hero-container">
+                <div class="hero-illustration">
+                    <img src="Assets/Images/device.png" alt="HubPipe Devices" onerror="this.style.display='none';">
+                </div>
+                <div class="hero-card">
+                    <h1>Report an Issue or Bug report</h1>
+                    <p style="max-width: 480px; margin: 0 auto 28px auto; line-height: 1.5;">
+                        If you find an bug or getting an cyberbullied HubPipe<br>you can report here!
+                    </p>
+                    <div class="hero-actions">
+                        <button class="primary-btn" style="padding: 12px 48px;" onclick="openReportForm()">Report!</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="report-form-section" style="display: none; max-width: 560px; width: 100%; margin: 28px auto; background-color: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 28px; text-align: left;">
+                <h3 style="color: var(--primary); margin-bottom: 14px;">Submit Your Report (wadifayad@gmail.com)</h3>
+                <form class="simple-form" onsubmit="handleReportSubmit(event)">
+                    <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Issue Type</label>
+                    <select id="report-type" required>
+                        <option value="bug">Bug / Technical Issue</option>
+                        <option value="safety">Cyberbullying / Safety Report</option>
+                        <option value="other">Other Feedback</option>
+                    </select>
+                    <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Username or Link (optional)</label>
+                    <input type="text" id="report-target" placeholder="e.g. @Username1234">
+                    <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Description</label>
+                    <textarea id="report-details" rows="4" placeholder="Describe what happened..." required></textarea>
+                    <button type="submit" class="primary-btn full-width" style="border-radius: 99px;">Send Report</button>
                 </form>
             </div>
         </main>
     </div>
 
-    <div id="chat-modal" class="modal-overlay" style="display: none;">
-        <div class="modal-card">
-            <h3>Manage Communication Pipelines</h3>
-            <div class="modal-tabs">
-                <button id="tab-dm" class="tab-btn active" onclick="switchModalTab('dm')">Direct Message</button>
-                <button id="tab-group" class="tab-btn" onclick="switchModalTab('group')">Create Group</button>
-                <button id="tab-join" class="tab-btn" onclick="switchModalTab('join')">Join Group</button>
+    <!-- ================= 2. AUTHENTICATION SCREEN ================= -->
+    <div id="auth-screen" class="screen">
+        <div class="auth-wrapper-centered">
+            <div class="auth-brand-header" onclick="backToLanding()" title="Back to Home">
+                <img src="Assets/Images/logo-wordmark-light.png" alt="HubPipe" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                <span style="display:none; font-weight:800; color:var(--primary); font-size:26px;">HubPipe</span>
             </div>
-            <div class="form-group" style="margin-top: 15px;">
-                <label id="modal-input-label" for="modal-input">Recipient's Username</label>
-                <input type="text" id="modal-input" placeholder="e.g. @alex">
+
+            <div class="auth-card-screenshot">
+                <h2 id="auth-title">Login</h2>
+
+                <form id="auth-form" onsubmit="handleAuth(event)">
+                    <div class="input-group">
+                        <label id="email-label">Email or Username</label>
+                        <input type="text" id="email" required>
+                    </div>
+
+                    <div class="input-group">
+                        <label>Password</label>
+                        <input type="password" id="password" required>
+                    </div>
+
+                    <div class="input-group" id="verify-group" style="display: none;">
+                        <label>Password Verify</label>
+                        <input type="password" id="password-verify">
+                    </div>
+
+                    <div id="login-helpers" class="helper-row-center">
+                        <span class="text-link" onclick="switchAuthMode('forgot')">Forgot password</span>
+                    </div>
+
+                    <div class="google-btn-wrap">
+                        <button type="button" class="google-btn-screenshot" onclick="handleGoogleSignIn()">
+                            <svg width="18" height="18" viewBox="0 0 18 18">
+                                <path fill="#4285F4" d="M17.64 9.2c0-.63-.06-1.25-.19-1.84H9v3.48h4.84c-.21 1.12-.84 2.08-1.79 2.72v2.26h2.9c1.7-1.57 2.69-3.88 2.69-6.62z"/>
+                                <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.9-2.26c-.81.54-1.84.86-3.06.86-2.35 0-4.34-1.59-5.05-3.73H.92v2.33C2.42 15.86 5.48 18 9 18z"/>
+                                <path fill="#FBBC05" d="M3.95 10.79c-.18-.54-.28-1.12-.28-1.79s.1-1.25.28-1.79V4.88H.92C.33 6.05 0 7.48 0 9s.33 2.95.92 4.12l3.03-2.33z"/>
+                                <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58C13.46.89 11.43 0 9 0 5.48 0 2.42 2.14.92 4.88l3.03 2.33c.71-2.14 2.7-3.63 5.05-3.63z"/>
+                            </svg>
+                            <span>Login with Google</span>
+                        </button>
+                    </div>
+
+                    <button type="submit" id="main-auth-submit-btn" class="dialog-change-btn" style="display: none; margin-top: 20px;">Create & Verify</button>
+                </form>
+
+                <form id="forgot-form" style="display: none;" onsubmit="handleForgotPassword(event)">
+                    <p class="dialog-subtitle">Enter your Email to change your password</p>
+                    <div class="input-group" style="margin-top: 14px;">
+                        <input type="email" id="forgot-email" placeholder="(e.g UserCar123@outlook.com)" required>
+                    </div>
+                    <button type="submit" class="dialog-change-btn">Change</button>
+                    <div class="helper-row-center" style="margin-top: 16px;">
+                        <span class="text-link" onclick="switchAuthMode('login')">Back to Login</span>
+                    </div>
+                </form>
+
+                <!-- Inbox Notice Dialog -->
+                <div id="inbox-notice" style="display: none; text-align: center;">
+                    <p id="inbox-message" class="dialog-subtitle" style="line-height: 1.5; margin-bottom: 24px; color: #cccccc;">
+                        To complete setting up your<br>Account. check your mailbox<br>for an email from HubPipe<br>to verify your account.<br><br>
+                        <span style="font-size: 13px; color: #888888;">if you don't see an mail check your<br>spam folder</span>
+                    </p>
+                    <button type="button" id="inbox-action-btn" class="dialog-change-btn" onclick="verifyEmailAndProceedToSetup()">Ok, Open Mail</button>
+                </div>
+
+                <!-- Final Setup Form -->
+                <form id="final-setup-form" style="display: none;" onsubmit="completeFinalSetup(event)">
+                    <p class="dialog-subtitle" style="margin-bottom: 16px;">Enter your username (requried)</p>
+                    <div class="input-group">
+                        <input type="text" id="setup-username" placeholder="(e.g AppleBoy823)" required>
+                    </div>
+                    <button type="submit" class="dialog-change-btn" style="margin-top: 16px;">Finish 🎉</button>
+                </form>
+            </div>
+
+            <div class="auth-bottom-buttons" id="auth-bottom-buttons">
+                <button type="button" id="btn-bottom-login" class="pill-btn-light-orange" onclick="handleBottomAuthClick('login')">Login</button>
+                <button type="button" id="btn-bottom-signup" class="pill-btn-orange" onclick="handleBottomAuthClick('signup')">Sign Up</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= 3. LOADING SCREEN ================= -->
+    <div id="loading-screen" class="screen">
+        <div class="loading-container">
+            <img src="Assets/Images/logo-orange.png" alt="HubPipe" class="loading-logo" onerror="this.style.display='none';">
+            <h1 class="loading-title">HubPipe Setting your chats...</h1>
+            <p class="loading-tip">
+                Tip: HubPipe should be eaiser to use if not you<br>can check out our help page
+            </p>
+        </div>
+    </div>
+
+    <!-- ================= 4. MAIN HUB & CHAT APPLICATION SCREEN ================= -->
+    <div id="chat-screen" class="screen">
+        <!-- Mobile Drawer Backdrop -->
+        <div id="mobile-drawer-backdrop" class="mobile-backdrop" onclick="closeMobileDrawers()"></div>
+
+        <!-- Left Navigation Sidebar -->
+        <aside id="left-sidebar" class="left-sidebar">
+            <div class="sidebar-top-header">
+                <div class="brand-cluster">
+                    <div class="orange-circle-icon" onclick="openHubView()" style="cursor: pointer;" title="Hub Home">
+                        <img src="Assets/Images/logo-white.png" alt="HubPipe" onerror="this.style.display='none';">
+                    </div>
+                    <div>
+                        <div class="sidebar-title-text">HubPipe</div>
+                        <div id="online-status-text" class="online-green-text">Online: [NO FRIENDS]</div>
+                    </div>
+                </div>
+                <button class="home-circle-btn" onclick="openHubView()" title="Hub Home">
+                    <img src="Assets/Images/Icons/home.png" alt="Home" class="ui-icon-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                    <span style="display:none;">🏠</span>
+                </button>
+            </div>
+
+            <div class="sidebar-divider"></div>
+
+            <!-- Top Friends Section -->
+            <div id="top-friends-section" style="display: none;">
+                <div class="top-friends-heading">Top Friends</div>
+                <div id="top-friends-row" class="top-friends-row"></div>
+                <div class="sidebar-divider"></div>
+            </div>
+
+            <!-- Group Chats List / Empty State -->
+            <div class="sidebar-groups-area">
+                <div id="sidebar-groups-empty" class="empty-state-center">
+                    No Group Chat?, Create One!
+                </div>
+                <div id="rooms-list" class="groups-card-list"></div>
+            </div>
+
+            <button class="minimized-add-btn" onclick="openCreateModal('group')" title="Join or Create +">+</button>
+            <button class="sidebar-collapse-tab" onclick="toggleLeftSidebar()" title="Toggle Sidebar">&lt;</button>
+
+            <!-- Bottom Dock -->
+            <div class="sidebar-bottom-dock">
+                <div class="sidebar-divider" style="margin-bottom: 10px;"></div>
+                <div class="get-started-label">Get Started by</div>
+                <div class="get-started-row">
+                    <button class="green-action-btn" onclick="openCreateModal('group')">Join or Create +</button>
+                    <button class="green-action-btn" onclick="toggleDiscoverView()">Discover</button>
+                </div>
+
+                <div class="user-profile-pill-card" onclick="openOwnProfileModal()">
+                    <img id="footer-pfp" src="https://api.dicebear.com/7.x/bottts/svg?seed=hubpipe" alt="Avatar">
+                    <div class="user-meta">
+                        <div id="footer-username">@Username1234</div>
+                        <div id="footer-tag">#4321 <span id="footer-status-badge" class="status-pill-tag">• Online</span></div>
+                    </div>
+                    <button type="button" id="profile-settings-btn" class="gear-icon-btn" onclick="event.stopPropagation(); openProfileModal();" title="Settings">
+                        <img src="Assets/Images/Icons/settings.png" alt="Settings" class="settings-icon-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span class="gear-icon" style="display:none;">⚙️</span>
+                    </button>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Center Hub / Chat / Discover Pane -->
+        <main class="center-pane">
+            <!-- Top Search, Mobile Nav, Pins & Icons Bar -->
+            <header class="hub-top-bar" id="main-hub-top-bar">
+                <button type="button" class="mobile-menu-btn" onclick="toggleMobileLeftSidebar()" title="Menu">☰</button>
+                <div class="hub-search-wrapper">
+                    <button type="button" id="hub-pin-btn" class="top-icon-inline-btn" style="display: none;" onclick="openPinnedMessagesModal()" title="View Pinned Messages">
+                        <img src="Assets/Images/Icons/pin.png" alt="Pinned" class="top-bar-icon-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span style="display:none;">📌</span>
+                    </button>
+                    <input type="text" id="hub-search-input" placeholder="Search something like “chat!”" oninput="handleHubSearch()">
+                </div>
+                <button id="hub-people-icon" class="top-icon-btn" style="display: none;" onclick="toggleRightSidebar()" title="Toggle Friends / Members">
+                    <img src="Assets/Images/Icons/friends.png" alt="Friends" class="top-bar-icon-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                    <span style="display:none;">👥</span>
+                </button>
+            </header>
+
+            <!-- HUB HOME VIEW -->
+            <div id="hub-home-view" class="pane-view active">
+                <div class="hub-content-scroll">
+                    <h1 class="hub-main-heading">Hub</h1>
+                    <div class="hub-line"></div>
+
+                    <button class="add-friend-wide-pill" onclick="openCreateModal('dm')">
+                        Add Friend +
+                    </button>
+
+                    <div id="incoming-friend-requests-area" class="incoming-requests-box" style="display: none;"></div>
+
+                    <div class="hub-line"></div>
+
+                    <h2 class="hub-sub-heading">Friends</h2>
+
+                    <div id="hub-friends-empty" class="empty-state-center" style="min-height: 220px;">
+                        No Friends, try to add a friend!
+                    </div>
+                    <div id="hub-friends-list" class="hub-friends-stack"></div>
+                </div>
+            </div>
+
+            <!-- ACTIVE GROUP / DM CHAT VIEW -->
+            <div id="active-chat-container" class="pane-view">
+                <div id="chat-banner-area" class="chat-banner-area">
+                    <img id="current-room-banner" src="Assets/Images/logo-orange.png" alt="Group Banner" class="chat-banner-thumb">
+                    <h1 class="chat-banner-title" id="current-room-title">Group Chat Name</h1>
+                    <p class="chat-banner-desc" id="current-room-desc">Hello this is a group chat Description!</p>
+                    <div class="chat-banner-date" id="current-room-date">Nov 19 2026</div>
+
+                    <!-- Call, Video Call, Screen Stream & Group Channel/Voice/Edit Controls -->
+                    <div class="chat-action-toolbar" id="chat-action-toolbar">
+                        <button type="button" class="toolbar-chip-btn" onclick="startCallSession('Voice Call')">📞 Call</button>
+                        <button type="button" class="toolbar-chip-btn" onclick="startCallSession('Video Call')">🎥 Video Call</button>
+                        <button type="button" class="toolbar-chip-btn" onclick="startCallSession('Screen Stream')">🖥️ Stream Screen</button>
+                        <button type="button" id="add-channel-btn" class="toolbar-chip-btn" style="display: none;" onclick="addGroupChannel()"># Add Channel</button>
+                        <button type="button" id="add-voice-btn" class="toolbar-chip-btn" style="display: none;" onclick="addGroupVoiceChannel()">🔊 Add Voice</button>
+                        <button type="button" id="edit-server-btn" class="toolbar-chip-btn" style="display: none;" onclick="openServerEditorModal()">✏️ Edit Server</button>
+                    </div>
+
+                    <!-- Channels & Voice Strip for Group Chats -->
+                    <div id="group-channels-strip" class="channels-strip" style="display: none;"></div>
+                </div>
+
+                <!-- Active Call / Video / Screen Stream Stage -->
+                <div id="active-call-banner" class="call-session-bar" style="display: none;">
+                    <div class="call-stage-header">
+                        <span id="active-call-label">📞 Voice Call active</span>
+                        <button type="button" class="danger-btn" style="padding: 5px 12px; font-size: 12px;" onclick="endCallSession()">End</button>
+                    </div>
+                    <video id="call-local-video" class="call-video-preview" autoplay muted playsinline style="display: none;"></video>
+                </div>
+
+                <div id="messages-log" class="messages-log"></div>
+
+                <!-- Categorized Emoji & GIF Picker -->
+                <div id="media-picker" class="media-picker" style="display: none;">
+                    <div id="emoji-picker-panel" style="display: none;">
+                        <div class="picker-tabs-row" id="emoji-category-tabs"></div>
+                        <div id="emoji-picker-grid" class="picker-grid"></div>
+                    </div>
+
+                    <div id="gif-picker-panel" style="display: none;">
+                        <div class="gif-search-bar">
+                            <input type="text" id="gif-search-input" placeholder="Search GIFs..." onkeydown="if(event.key==='Enter'){event.preventDefault(); searchGifs();}">
+                            <button type="button" class="primary-btn gif-search-btn" onclick="searchGifs()">Search</button>
+                            <div class="gif-source-pills">
+                                <button type="button" class="gif-source-btn active" data-source="all" onclick="setGifSource('all', this)">All</button>
+                                <button type="button" class="gif-source-btn" data-source="giphy" onclick="setGifSource('giphy', this)">Giphy</button>
+                                <button type="button" class="gif-source-btn" data-source="tenor" onclick="setGifSource('tenor', this)">Tenor</button>
+                            </div>
+                        </div>
+                        <div id="gif-picker-grid" class="gif-picker-grid"></div>
+                    </div>
+                </div>
+
+                <!-- Reply Banner Above Input Box -->
+                <div id="replying-to-bar" class="reply-preview-bar" style="display: none;">
+                    <div class="reply-preview-text">
+                        <span>Replying to <strong id="replying-to-author">@User</strong>: </span>
+                        <span id="replying-to-snippet"></span>
+                    </div>
+                    <button type="button" class="secondary-btn" style="padding: 3px 9px; font-size: 11px;" onclick="cancelReply()">✕</button>
+                </div>
+
+                <!-- Staged Attachment Preview (Spoiler Toggle & Delete before sending) -->
+                <div id="staged-attachment-bar" class="staged-attachment-bar" style="display: none;">
+                    <div class="staged-file-info">
+                        <img id="staged-file-thumb" src="" alt="Preview" style="display: none; width: 38px; height: 38px; border-radius: 8px; object-fit: cover;">
+                        <div>
+                            <div id="staged-file-name" style="font-size: 13px; font-weight: 700;">file.png</div>
+                            <div id="staged-file-size" style="font-size: 11px; color: var(--text-muted);">0 KB</div>
+                        </div>
+                    </div>
+                    <div class="staged-file-actions">
+                        <button type="button" id="staged-spoiler-btn" class="secondary-btn" style="padding: 5px 10px; font-size: 12px;" onclick="toggleStagedSpoiler()">👁️ Mark Spoiler</button>
+                        <button type="button" class="danger-btn" style="padding: 5px 10px; font-size: 12px;" onclick="removeStagedAttachment()">🗑️ Delete</button>
+                    </div>
+                </div>
+
+                <!-- Chat Input Bar with Icon Assets -->
+                <form class="chat-input-area" onsubmit="sendMessage(event)">
+                    <input type="text" id="message-input" placeholder="Type anything here..." autocomplete="off">
+                    <button type="submit" class="icon-action-btn send-btn" title="Send">
+                        <img src="Assets/Images/Icons/send.png" alt="Send" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span style="display:none;">Send</span>
+                    </button>
+                    <button type="button" class="icon-action-btn" onclick="togglePicker('emoji')" title="Emojis">
+                        <img src="Assets/Images/Icons/emoji.png" alt="Emoji" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span style="display:none;">Emoji</span>
+                    </button>
+                    <button type="button" class="icon-action-btn" onclick="togglePicker('gif')" title="GIFs">
+                        <img src="Assets/Images/Icons/gif.png" alt="GIF" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span style="display:none;">GIF</span>
+                    </button>
+                    <button type="button" class="icon-action-btn" onclick="document.getElementById('file-upload-input').click()" title="Upload File">
+                        <img src="Assets/Images/Icons/upload.png" alt="Upload File" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+                        <span style="display:none;">Upload</span>
+                    </button>
+                    <input type="file" id="file-upload-input" style="display: none;" onchange="handleFileAttachment(event)">
+                </form>
+            </div>
+
+            <!-- DISCOVER GROUPS VIEW -->
+            <div id="discover-container" class="pane-view">
+                <header class="hub-top-bar">
+                    <div class="hub-search-wrapper">
+                        <input type="text" id="discover-search" placeholder="Search something like “chat fun!”" oninput="renderDiscoverCards()">
+                    </div>
+                </header>
+
+                <div class="discover-content-scroll">
+                    <div class="discover-header-row">
+                        <h1 class="discover-main-title">DISCOVER GROUPS</h1>
+                        <button class="create-group-pill-btn" onclick="openCreateModal('group')">Create Group +</button>
+                    </div>
+
+                    <div class="discover-card-container-box">
+                        <div id="discover-grid" class="discover-grid-cards"></div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- Right Sidebar: List of Friends / List of Chat Members -->
+        <aside id="right-sidebar" class="right-sidebar">
+            <div class="right-friends-header">
+                <h3 id="right-sidebar-title">List of Friends</h3>
+                <div class="sidebar-divider" style="margin-top: 12px;"></div>
+            </div>
+            <div id="right-friends-empty" class="empty-state-center">
+                No Friends, try to add a friend!
+            </div>
+            <div id="right-friends-list" class="right-friends-stack"></div>
+            <div id="members-list" class="members-stack" style="display: none;"></div>
+        </aside>
+    </div>
+
+    <!-- ================= 5. MODALS & CONTEXT MENUS ================= -->
+    <!-- Custom Alert / Status Dialog Modal -->
+    <div id="custom-dialog-modal" class="modal-overlay" style="display: none; z-index: 2000;">
+        <div class="modal-box" style="text-align: center; max-width: 380px;">
+            <h3 id="custom-dialog-title">Notice</h3>
+            <p id="custom-dialog-message" style="color: var(--text-muted); margin: 14px 0 20px 0; font-size: 14px; line-height: 1.45;"></p>
+            <div class="modal-actions" style="justify-content: center;">
+                <button type="button" class="primary-btn" onclick="closeCustomDialog()">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Reaction Picker Modal (Every Emoji Works) -->
+    <div id="reaction-picker-modal" class="modal-overlay" style="display: none; z-index: 1650;">
+        <div class="modal-box" style="max-width: 360px;">
+            <h3>Add Reaction</h3>
+            <div class="quick-reactions-row" style="display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0;">
+                <button type="button" class="picker-item" onclick="applySelectedReaction('👍')">👍</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('❤️')">❤️</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('😂')">😂</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('😮')">😮</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('😢')">😢</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('🔥')">🔥</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('🎉')">🎉</button>
+                <button type="button" class="picker-item" onclick="applySelectedReaction('💯')">💯</button>
+            </div>
+            <div id="reaction-full-grid" class="picker-grid" style="max-height: 180px; overflow-y: auto;"></div>
+            <div class="modal-actions" style="margin-top: 12px;">
+                <button type="button" class="secondary-btn full-width" onclick="closeReactionPickerModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Forward Message Modal -->
+    <div id="forward-message-modal" class="modal-overlay" style="display: none; z-index: 1650;">
+        <div class="modal-box" style="max-width: 400px;">
+            <h3>Forward Message</h3>
+            <p id="forward-preview-snippet" style="font-size: 13px; color: var(--text-muted); margin: 10px 0;"></p>
+            <div id="forward-targets-list" class="accounts-stack-box" style="max-height: 220px;"></div>
+            <div class="modal-actions" style="margin-top: 14px;">
+                <button type="button" class="secondary-btn full-width" onclick="closeForwardModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- File / Image / GIF / PDF / Code Preview Modal (Includes Share Button) -->
+    <div id="file-preview-modal" class="modal-overlay" style="display: none; z-index: 1600;">
+        <div class="modal-box" style="max-width: 560px;">
+            <h3 id="preview-modal-title">Attachment Preview</h3>
+            <div id="preview-modal-body" class="preview-body-box"></div>
+            <div class="modal-actions" id="preview-modal-actions" style="margin-top: 16px;">
+                <button type="button" class="secondary-btn" onclick="closeFilePreviewModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Server Editor Modal (Description, Icon & Channels Rename/Delete) -->
+    <div id="server-editor-modal" class="modal-overlay" style="display: none; z-index: 1550;">
+        <div class="modal-box" style="max-width: 460px;">
+            <h3>Edit Server</h3>
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Server Name</label>
+            <input type="text" id="edit-server-name-input" placeholder="Server Name">
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Server Description</label>
+            <textarea id="edit-server-desc-input" rows="2" placeholder="Server Description"></textarea>
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Server Icon Image / GIF</label>
+            <input type="file" id="edit-server-icon-input" accept="image/*,.gif" onchange="handleServerEditIconUpload(event)">
+
+            <hr class="modal-divider">
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Channels & Voice</label>
+            <div id="edit-server-channels-list" class="channel-manage-list"></div>
+
+            <div class="modal-actions" style="margin-top: 16px;">
+                <button type="button" class="primary-btn" onclick="saveServerEdits()">Save Server</button>
+                <button type="button" class="secondary-btn" onclick="closeServerEditorModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Pinned Messages Modal -->
+    <div id="pinned-messages-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box" style="max-width: 440px;">
+            <h3>Pinned Messages</h3>
+            <div id="pinned-messages-list" class="pinned-list-box"></div>
+            <div class="modal-actions" style="margin-top: 16px;">
+                <button type="button" class="secondary-btn full-width" onclick="closePinnedMessagesModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- User Profile View Modal (Always shows Add Friend & Report buttons) -->
+    <div id="user-profile-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box profile-card-modal" style="max-width: 420px; padding: 0; overflow: hidden;">
+            <div id="view-user-banner" class="profile-view-banner"></div>
+            <div style="padding: 0 24px 24px 24px;">
+                <div class="profile-view-avatar-row">
+                    <img id="view-user-pfp" src="" alt="Avatar">
+                    <span id="view-user-status-badge" class="status-pill-tag">Online</span>
+                </div>
+                <h3 id="view-user-username" style="margin-bottom: 4px;">@User</h3>
+                <p id="view-user-bio" style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px;"></p>
+                <div id="view-user-since" style="font-size: 12px; color: var(--text-muted); margin-bottom: 16px;"></div>
+                <div class="modal-actions">
+                    <button type="button" class="primary-btn" id="view-user-add-friend-btn" onclick="addFriendFromProfile()">Add Friend</button>
+                    <button type="button" class="danger-btn" id="view-user-report-btn" onclick="reportUserFromProfile()">Report</button>
+                    <button type="button" class="secondary-btn" onclick="closeUserProfileModal()">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Own Profile Customizer Modal -->
+    <div id="own-profile-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box" style="max-width: 460px;">
+            <h3>Customize Your Profile</h3>
+            <div id="own-banner-preview" class="profile-view-banner" style="border-radius: 12px; margin-bottom: 14px;"></div>
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Status</label>
+            <select id="own-status-select">
+                <option value="Online">🟢 Online</option>
+                <option value="Sleep">🌙 Sleep</option>
+                <option value="Do Not Disturb">⛔ Do Not Disturb</option>
+                <option value="Offline">⚫ Offline</option>
+            </select>
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Username</label>
+            <input type="text" id="own-profile-username" placeholder="Username">
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Name Display Style</label>
+            <select id="own-name-style">
+                <option value="normal">Normal (@Name)</option>
+                <option value="bold-accent">Accent Highlight</option>
+                <option value="italic-subtle">Italic Subtle</option>
+            </select>
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Bio</label>
+            <textarea id="own-profile-bio" rows="2" placeholder="Write a short bio..."></textarea>
+
+            <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:6px;">Banner Color or Image URL</label>
+            <div style="display: flex; gap: 8px; margin-bottom: 10px;">
+                <input type="color" id="own-banner-color" value="#ff6600" style="width: 52px; height: 42px; padding: 2px; margin-bottom: 0;">
+                <input type="text" id="own-banner-url" placeholder="https://example.com/banner.jpg" style="margin-bottom: 0;">
+            </div>
+            <button type="button" class="secondary-btn full-width" style="margin-bottom: 12px;" onclick="document.getElementById('own-banner-file-input').click()">Upload Banner Image / GIF</button>
+            <input type="file" id="own-banner-file-input" accept="image/*,.gif" style="display: none;" onchange="handleOwnBannerFileUpload(event)">
+
+            <div class="modal-actions">
+                <button type="button" class="primary-btn" onclick="saveOwnProfileCustomization()">Save Profile</button>
+                <button type="button" class="secondary-btn" onclick="closeOwnProfileModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Friend Context Menu (Right-Click) -->
+    <div id="friend-context-menu" class="context-menu-box" style="display: none;">
+        <div class="context-item" onclick="executeContextAction('profile')">View Profile</div>
+        <div class="context-item" onclick="executeContextAction('call')">📞 Voice Call</div>
+        <div class="context-item" onclick="executeContextAction('videocall')">🎥 Video Call</div>
+        <div class="context-item" onclick="executeContextAction('stream')">🖥️ Stream Screen</div>
+        <div class="context-item" onclick="executeContextAction('nickname')">Add friend nickname</div>
+        <div class="context-item" onclick="executeContextAction('pin')">Pin</div>
+        <div class="context-item" onclick="executeContextAction('invite')">Invite to group chat</div>
+        <div class="context-item" onclick="executeContextAction('ignore')">Ignore</div>
+        <div class="context-item" onclick="executeContextAction('mute')">Mute</div>
+        <div class="context-item" onclick="executeContextAction('report')">Report</div>
+        <div class="context-item danger" onclick="executeContextAction('block')">Block</div>
+    </div>
+
+    <!-- Server / Group Chat Context Menu (Right-Click) -->
+    <div id="server-context-menu" class="context-menu-box" style="display: none;">
+        <div class="context-item" onclick="executeServerContextAction('invite')">Invite to a Server</div>
+        <div class="context-item" onclick="executeServerContextAction('add-channel')"># Add Text Channel</div>
+        <div class="context-item" onclick="executeServerContextAction('add-voice')">🔊 Add Voice Channel</div>
+        <div class="context-item" onclick="executeServerContextAction('mark-read')">Mark as Read</div>
+        <div class="context-item" onclick="executeServerContextAction('mute')">Mute Server</div>
+        <div class="context-item" onclick="executeServerContextAction('edit')">Edit Server Info</div>
+        <div class="context-item danger" onclick="executeServerContextAction('leave')">Leave Server</div>
+    </div>
+
+    <!-- Message / File Attachment Context Menu (Right-Click with Reply, Forward, Share & React) -->
+    <div id="message-context-menu" class="context-menu-box" style="display: none;">
+        <div class="context-item" onclick="executeMessageContextAction('reply')">↩️ Reply</div>
+        <div class="context-item" onclick="executeMessageContextAction('forward')">➡️ Forward</div>
+        <div class="context-item" onclick="executeMessageContextAction('react')">😊 React</div>
+        <div class="context-item" onclick="executeMessageContextAction('share')">🔗 Share</div>
+        <div class="context-item" onclick="executeMessageContextAction('open')">📄 Preview / Download File</div>
+        <div class="context-item" onclick="executeMessageContextAction('copy')">📋 Copy Message</div>
+        <div class="context-item" onclick="executeMessageContextAction('pin')">📌 Pin Message</div>
+        <div class="context-item danger" id="ctx-delete-message-btn" onclick="executeMessageContextAction('delete')">🗑️ Delete Message</div>
+    </div>
+
+    <!-- Friend Request Prompt Modal (Accept / Decline) -->
+    <div id="friend-request-prompt-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box" style="text-align: center;">
+            <h3>Friend Request</h3>
+            <p id="friend-request-prompt-text" style="color: var(--text-muted); margin: 14px 0 20px 0; font-size: 14px;"></p>
+            <div class="modal-actions" style="justify-content: center;">
+                <button type="button" class="primary-btn" onclick="respondToFriendRequestPrompt(true)">Accept Friendship</button>
+                <button type="button" class="secondary-btn" onclick="respondToFriendRequestPrompt(false)">Decline</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Create Group / Join by Invite Link / Add Friend Modal -->
+    <div id="create-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box">
+            <div class="modal-tabs">
+                <button id="modal-tab-group" class="tab-pill active" onclick="switchModalTab('group')">Create Group</button>
+                <button id="modal-tab-invite" class="tab-pill" onclick="switchModalTab('invite')">Join via Invite</button>
+                <button id="modal-tab-dm" class="tab-pill" onclick="switchModalTab('dm')">Add Friend +</button>
+            </div>
+            <h3 id="modal-heading">Create Group +</h3>
+            <input type="text" id="modal-input" placeholder="Group Chat Name">
+            <input type="text" id="modal-desc-input" placeholder="Hello this is a Group Chat Description!">
+            <div id="group-banner-upload-wrap" style="margin-bottom: 12px;">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Group Icon or GIF (Optional)</label>
+                <input type="file" id="group-banner-input" accept="image/*,.gif" onchange="handleGroupBannerUpload(event)" style="margin-bottom: 6px;">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Group Banner Image or GIF (Optional)</label>
+                <input type="file" id="group-header-banner-input" accept="image/*,.gif" onchange="handleGroupHeaderBannerUpload(event)" style="margin-bottom: 6px;">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Visibility</label>
+                <select id="group-visibility-select" style="margin-bottom: 0;">
+                    <option value="public">Public (Shows in Discover)</option>
+                    <option value="private">Private (Invite Only)</option>
+                </select>
             </div>
             <div class="modal-actions">
-                <button class="btn-secondary" onclick="closeModal()">Cancel</button>
-                <button id="modal-submit-btn" class="btn-primary" style="margin-top: 0; padding: 10px 20px; width: auto;" onclick="createNewChat()">Create</button>
+                <button class="secondary-btn" onclick="closeModal()">Cancel</button>
+                <button class="primary-btn" onclick="createNewChat()">Confirm</button>
             </div>
         </div>
     </div>
 
-    <div id="share-invite-modal" class="modal-overlay" style="display: none;">
-        <div class="modal-card">
-            <h3>Pipeline Invite Token Details</h3>
-            <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 6px;">
-                Provide this secure token index key to other peers to index them directly inside <span id="share-modal-room-name"></span>.
-            </p>
-            <div id="share-modal-token-pill" class="invite-token-pill">TOKEN_PLACEHOLDER</div>
-            
-            <div class="share-actions-grid">
-                <button class="btn-share-grid-item" onclick="window.copyInviteTokenFromModal()">
-                    <span style="font-size:1.3rem;">📋</span> Copy Key
-                </button>
-                <button class="btn-share-grid-item" onclick="window.shareInviteNativeSystem()">
-                    <span style="font-size:1.3rem;">📤</span> System Share
-                </button>
-                <button class="btn-share-grid-item" onclick="window.sendInviteEmail()">
-                    <span style="font-size:1.3rem;">✉️</span> Email Peer
-                </button>
+    <!-- Categorized Profile & Account Settings Modal -->
+    <div id="profile-modal" class="modal-overlay" style="display: none;">
+        <div class="modal-box" style="max-width: 540px;">
+            <div class="settings-modal-header">
+                <h3>Settings</h3>
+                <button type="button" class="mode-switch-pill" id="light-dark-toggle-btn" onclick="toggleLightDarkMode()">☀️ Light Mode</button>
             </div>
-            <div class="modal-actions" style="margin-top:20px;">
-                <button class="btn-secondary" onclick="window.closeInviteModal()" style="width:100%;">Close Panel</button>
+
+            <!-- Settings Category Tabs -->
+            <div class="settings-category-tabs">
+                <button type="button" class="settings-cat-btn active" data-cat="profile" onclick="switchSettingsCategory('profile', this)">Profile</button>
+                <button type="button" class="settings-cat-btn" data-cat="theme" onclick="switchSettingsCategory('theme', this)">Theme</button>
+                <button type="button" class="settings-cat-btn" data-cat="wallpaper" onclick="switchSettingsCategory('wallpaper', this)">Wallpaper</button>
+                <button type="button" class="settings-cat-btn" data-cat="notifications" onclick="switchSettingsCategory('notifications', this)">Notifications</button>
+                <button type="button" class="settings-cat-btn" data-cat="messages" onclick="switchSettingsCategory('messages', this)">Messages</button>
+                <button type="button" class="settings-cat-btn" data-cat="permissions" onclick="switchSettingsCategory('permissions', this)">Permissions</button>
+                <button type="button" class="settings-cat-btn" data-cat="keybinds" onclick="switchSettingsCategory('keybinds', this)">Keybinds</button>
+                <button type="button" class="settings-cat-btn" data-cat="language" onclick="switchSettingsCategory('language', this)">Language</button>
+                <button type="button" class="settings-cat-btn" data-cat="account" onclick="switchSettingsCategory('account', this)">Account</button>
             </div>
-        </div>
-    </div>
 
-    <div id="trust-link-modal" class="modal-overlay" style="display: none;">
-        <div class="modal-card" style="max-width: 450px;">
-            <h3 style="color: #ff3b30;">External Link Warning ⚠️</h3>
-            <p style="font-size: 0.95rem; margin-top: 12px; color: var(--text-main); line-height: 1.4;">
-                Are you sure you trust the user who sent this link? Unverified destinations could contain phishing threats or malicious tracking objects.
-            </p>
-            <div style="background: var(--input-bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px; font-size: 0.85rem; margin-top: 12px; word-break: break-all; color: var(--text-muted);" id="trust-modal-target-url">
-                http://example.com
+            <!-- Category 1: Profile & Multi-Account Switcher (up to 10 accounts) -->
+            <div id="settings-cat-profile" class="settings-cat-panel active">
+                <div class="profile-preview-row">
+                    <img id="profile-pfp-preview" src="https://api.dicebear.com/7.x/bottts/svg?seed=default" alt="Avatar" onclick="document.getElementById('custom-avatar-input').click()" title="Click to upload custom image or GIF avatar" style="cursor: pointer;">
+                    <button type="button" class="secondary-btn" onclick="document.getElementById('custom-avatar-input').click()">Upload Image / GIF</button>
+                    <button type="button" class="secondary-btn" onclick="openOwnProfileModal()">Customize Profile</button>
+                    <input type="file" id="custom-avatar-input" accept="image/*,.gif" style="display: none;" onchange="handleCustomAvatarUpload(event)">
+                </div>
+
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Username</label>
+                <input type="text" id="profile-username-input" placeholder="Username">
+
+                <hr class="modal-divider">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Saved Accounts (<span id="saved-accounts-count">0</span>/10)</label>
+                <div id="saved-accounts-list" class="accounts-stack-box"></div>
+                <div style="display: flex; gap: 8px; margin-top: 8px;">
+                    <input type="text" id="new-account-username" placeholder="Add second/extra account username..." style="margin-bottom: 0;">
+                    <button type="button" id="add-account-btn" class="secondary-btn" onclick="addSavedAccount()">+ Add Account</button>
+                </div>
             </div>
-            <div class="modal-actions" style="margin-top: 20px;">
-                <button class="btn-secondary" onclick="closeTrustModal()">Cancel</button>
-                <button id="trust-modal-continue-btn" class="btn-primary" style="margin-top:0; width:auto; padding: 10px 24px;">
-                    Continue (5)
-                </button>
-            </div>
-        </div>
-    </div>
 
-    <script>
-        window.isSignUpMode = false;
-        window.currentModalTab = 'dm';
-        
-        let pendingTargetUrl = "";
-        let interceptTimer = null;
-        let activeModalInviteToken = "";
-        let activeModalRoomName = "";
+            <!-- Category 2: Custom Theme & Gradients (Includes Custom Gradient Builder) -->
+            <div id="settings-cat-theme" class="settings-cat-panel">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:8px;">Theme Presets & Gradients</label>
+                <div class="theme-presets-row">
+                    <button type="button" class="theme-swatch" style="background-color: #ff6600;" onclick="applyThemePreset('#ff6600', '#000000', '#1c1c1c', 'dark')" title="HubPipe Dark"></button>
+                    <button type="button" class="theme-swatch" style="background-color: #ffffff; border-color: #888888;" onclick="applyThemePreset('#ff6600', '#ffffff', '#f3f4f6', 'light')" title="HubPipe Light Mode"></button>
+                    <button type="button" class="theme-swatch" style="background-color: #00b85c;" onclick="applyThemePreset('#00b85c', '#050f0a', '#122119', 'dark')" title="Emerald Green"></button>
+                    <button type="button" class="theme-swatch" style="background-color: #3b82f6;" onclick="applyThemePreset('#3b82f6', '#060b14', '#111827', 'dark')" title="Cyber Blue"></button>
+                    <button type="button" class="theme-swatch" style="background: linear-gradient(135deg, #ff6600, #ff0055);" onclick="applyGradientTheme('linear-gradient(135deg, #ff6600, #ff0055)', 'linear-gradient(180deg, #1b0a12, #000000)', 'linear-gradient(135deg, #241219, #151515)')" title="Sunset Gradient"></button>
+                    <button type="button" class="theme-swatch" style="background: linear-gradient(135deg, #00b85c, #00d2ff);" onclick="applyGradientTheme('linear-gradient(135deg, #00b85c, #00d2ff)', 'linear-gradient(180deg, #071c18, #000000)', 'linear-gradient(135deg, #0d2420, #141918)')" title="Aurora Gradient"></button>
+                    <button type="button" class="theme-swatch" style="background: linear-gradient(135deg, #a855f7, #ec4899);" onclick="applyGradientTheme('linear-gradient(135deg, #a855f7, #ec4899)', 'linear-gradient(180deg, #1a0b26, #000000)', 'linear-gradient(135deg, #22112e, #16121a)')" title="Cyberpunk Gradient"></button>
+                </div>
 
-        // Standard expressive emoji character array matrix
-        const emojiSet = [
-            '😀','😃','😄','😁','😆','😅','😂','🤣','😊','😇','🙂','🙃','😉','😌','😍','🥰','😘','😗',
-            '😙','😚','😋','😛','😝','😜','🤪','🤨','🧐','🤓','😎','🤩','🥳','😏','😒','😞','😔','😟',
-            '😕','🙁','☹️','😣','😖','😫','😩','🥺','😢','😭','😤','😠','😡','🤬','🤯','😳','🥵','🥶',
-            '😱','😨','😰','😥','😓','🤗','🤔','🤭','🤫','🤥','😶','😐','😑','😬','🙄','😯','😦','😧',
-            '😮','😲','🥱','😴','🤤','😪','😵','🤐','🥴','🤢','🤮','🤧','😷','🤒','🤕','🤑','🤠','😈'
-        ];
-
-        // Initialize Emoji Elements
-        document.addEventListener("DOMContentLoaded", () => {
-            const grid = document.getElementById('emoji-grid');
-            emojiSet.forEach(emoji => {
-                const span = document.createElement('span');
-                span.innerText = emoji;
-                span.onclick = () => {
-                    const input = document.getElementById('message-input');
-                    input.value += emoji;
-                    input.focus();
-                };
-                grid.appendChild(span);
-            });
-            // Initial load of empty/loaded friends placeholder layout array
-            renderFriendsList();
-        });
-
-        window.toggleEmojiPicker = function() {
-            const el = document.getElementById('emoji-picker-panel');
-            el.style.display = (el.style.display === 'flex') ? 'none' : 'flex';
-        };
-
-        window.closeEmojiPicker = function() {
-            document.getElementById('emoji-picker-panel').style.display = 'none';
-        };
-
-        // Advanced Invite Dialog Modals System
-        window.openInviteModal = function(token, roomName) {
-            activeModalInviteToken = token;
-            activeModalRoomName = roomName;
-            document.getElementById('share-modal-room-name').innerText = `#${roomName}`;
-            document.getElementById('share-modal-token-pill').innerText = token;
-            document.getElementById('share-invite-modal').style.display = 'flex';
-        };
-
-        window.closeInviteModal = function() {
-            document.getElementById('share-invite-modal').style.display = 'none';
-        };
-
-        window.copyInviteTokenFromModal = function() {
-            navigator.clipboard.writeText(activeModalInviteToken).then(() => {
-                alert("Room connection token copied directly to clipboard!");
-            }).catch(() => {
-                alert(`Invite Token string context: ${activeModalInviteToken}`);
-            });
-        };
-
-        window.shareInviteNativeSystem = function() {
-            if (navigator.share) {
-                navigator.share({
-                    title: `Join our HubPipe channel Pipeline`,
-                    text: `Connect with me on HubPipe inside the conversation room pipeline channel context token structure: ${activeModalInviteToken}`,
-                    url: window.location.href
-                }).catch(err => console.log('System share dismissed:', err));
-            } else {
-                alert("Native Device Web Share API is not supported on this device/browser framework. Clipboard backup fallback executed.");
-                window.copyInviteTokenFromModal();
-            }
-        };
-
-        window.sendInviteEmail = function() {
-            const mailtoUri = `mailto:?subject=${encodeURIComponent("HubPipe Communication Chat Pipeline Invitation")}&body=${encodeURIComponent("Hello!\n\nJoin my private communication channel on HubPipe!\n\nRoom Name: #" + activeModalRoomName + "\nSecure Room Pipeline Access Token: " + activeModalInviteToken + "\n\nSee you there!")}`;
-            window.location.href = mailtoUri;
-        };
-
-        window.triggerLinkIntercept = function(url) {
-            pendingTargetUrl = url;
-            document.getElementById('trust-modal-target-url').innerText = url;
-            
-            const continueBtn = document.getElementById('trust-modal-continue-btn');
-            continueBtn.classList.add('btn-disabled-counter');
-            continueBtn.disabled = true;
-
-            document.getElementById('trust-link-modal').style.display = 'flex';
-
-            let countdown = 5;
-            continueBtn.innerText = `Continue (${countdown})`;
-
-            clearInterval(interceptTimer);
-            interceptTimer = setInterval(() => {
-                countdown--;
-                if (countdown <= 0) {
-                    clearInterval(interceptTimer);
-                    continueBtn.classList.remove('btn-disabled-counter');
-                    continueBtn.disabled = false;
-                    continueBtn.innerText = "Continue";
-                    continueBtn.onclick = () => {
-                        window.open(pendingTargetUrl, '_blank', 'noopener,noreferrer');
-                        closeTrustModal();
-                    };
-                } else {
-                    continueBtn.innerText = `Continue (${countdown})`;
-                }
-            }, 1000);
-        };
-
-        function closeTrustModal() {
-            clearInterval(interceptTimer);
-            document.getElementById('trust-link-modal').style.display = 'none';
-        }
-
-        function toggleMode(event) {
-            event.preventDefault();
-            window.isSignUpMode = !window.isSignUpMode;
-            const submitBtn = document.getElementById('submit-btn');
-            const switchText = document.getElementById('switch-text');
-            const switchLink = document.getElementById('switch-link');
-            const authForm = document.getElementById('auth-form');
-            authForm.reset();
-
-            if (window.isSignUpMode) {
-                submitBtn.innerText = 'Create Account';
-                switchText.innerText = 'Already have an account?';
-                switchLink.innerText = 'Sign In';
-            } else {
-                submitBtn.innerText = 'Sign In';
-                switchText.innerText = "Don't have an account?";
-                switchLink.innerText = 'Sign Up';
-            }
-        }
-
-        function switchSidebarView(targetPanel) {
-            document.querySelectorAll('.view-panel').forEach(el => el.classList.remove('active-view'));
-            document.querySelectorAll('.nav-tab').forEach(el => el.classList.remove('active-tab'));
-            
-            document.getElementById(`panel-${targetPanel}`).classList.add('active-view');
-            document.getElementById(`tab-nav-${targetPanel}`).classList.add('active-tab');
-
-            const actionBtn = document.getElementById('sidebar-action-btn');
-            const headerTitle = document.getElementById('panel-title-text');
-
-            if(targetPanel === 'chats') {
-                headerTitle.innerText = "Pipelines";
-                actionBtn.style.display = "flex";
-            } else {
-                headerTitle.innerText = targetPanel.charAt(0).toUpperCase() + targetPanel.slice(1);
-                actionBtn.style.display = "none";
-            }
-
-            // Explicitly force a UI render update on friends viewing panel trigger 
-            if(targetPanel === 'friends') {
-                renderFriendsList();
-            }
-        }
-
-        function toggleAppTheme() {
-            const currentTheme = document.documentElement.getAttribute('data-theme') || 'dark';
-            const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
-            document.documentElement.setAttribute('data-theme', nextTheme);
-        }
-
-        function processLocalImageFile(event) {
-            const file = event.target.files[0];
-            if (file) {
-                const reader = new FileReader();
-                reader.onload = function(e) {
-                    document.getElementById('profile-pfp-preview').src = e.target.result;
-                };
-                reader.readAsDataURL(file);
-            }
-        }
-
-        function searchFriendsHandler(event) {
-            if(event.key === 'Enter') {
-                let query = event.target.value.trim();
-                if(!query) return;
-
-                if (!query.startsWith('@')) {
-                    query = '@' + query;
-                }
-
-                if(!window.friendsList.includes(query)) {
-                    window.friendsList.push(query);
-                    alert(`Added ${query} to friends list!`);
-                }
-                event.target.value = '';
-                renderFriendsList();
-            }
-        }
-
-        function renderFriendsList() {
-            const container = document.getElementById('friends-list-container');
-            if(!container) return;
-
-            if(window.friendsList.length === 0) {
-                container.innerHTML = `
-                    <div style="padding: 20px 10px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; background: var(--panel-bg);">
-                        <p style="font-size:0.85rem; color:var(--text-muted); line-height: 1.4;">No pipeline connections established yet.</p>
-                        <p style="font-size:0.75rem; color:var(--accent-orange); margin-top: 4px;">Use the entry slot field above to track your peers.</p>
+                <div class="custom-color-grid">
+                    <div class="color-picker-item">
+                        <span>Accent</span>
+                        <input type="color" id="theme-accent-picker" value="#ff6600" oninput="previewCustomTheme()">
                     </div>
-                `;
-                return;
-            }
-            
-            container.innerHTML = '';
-            window.friendsList.forEach(friend => {
-                const row = document.createElement('div');
-                row.className = 'friend-row';
-                row.style.cursor = "pointer";
-                row.onclick = () => {
-                    window.currentModalTab = 'dm';
-                    document.getElementById('modal-input').value = friend;
-                    window.createNewChat();
-                };
-                row.innerHTML = `
-                    <img class="friend-avatar" src="https://api.dicebear.com/7.x/bottts/svg?seed=${friend.replace('@', '')}">
-                    <div style="flex-grow: 1;">
-                        <div style="font-weight:600; font-size:0.95rem; color: var(--text-main);">${friend}</div>
-                        <div style="font-size:0.75rem; color:var(--accent-orange);">Open Pipeline DM Channel</div>
+                    <div class="color-picker-item">
+                        <span>Sidebar</span>
+                        <input type="color" id="theme-sidebar-picker" value="#000000" oninput="previewCustomTheme()">
                     </div>
-                    <span style="font-size: 0.85rem; padding-right: 4px;">💬</span>
-                `;
-                container.appendChild(row);
-            });
-        }
+                    <div class="color-picker-item">
+                        <span>Hub BG</span>
+                        <input type="color" id="theme-bg-picker" value="#1c1c1c" oninput="previewCustomTheme()">
+                    </div>
+                </div>
 
-        function openModal() { document.getElementById('chat-modal').style.display = 'flex'; switchModalTab('dm'); }
-        function closeModal() { document.getElementById('chat-modal').style.display = 'none'; document.getElementById('modal-input').value = ''; }
-        
-        function switchModalTab(type) {
-            window.currentModalTab = type;
-            const dmTab = document.getElementById('tab-dm');
-            const groupTab = document.getElementById('tab-group');
-            const joinTab = document.getElementById('tab-join');
-            const label = document.getElementById('modal-input-label');
-            const input = document.getElementById('modal-input');
-            const submitBtn = document.getElementById('modal-submit-btn');
+                <hr class="modal-divider">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:8px;">Custom Color Gradient Builder</label>
+                <div class="custom-color-grid" style="margin-bottom: 10px;">
+                    <div class="color-picker-item">
+                        <span>Start</span>
+                        <input type="color" id="custom-grad-start" value="#ff6600">
+                    </div>
+                    <div class="color-picker-item">
+                        <span>End</span>
+                        <input type="color" id="custom-grad-end" value="#ec4899">
+                    </div>
+                    <div class="color-picker-item">
+                        <span>Angle</span>
+                        <select id="custom-grad-angle" style="width: 72px; padding: 4px; margin-bottom: 0; font-size: 12px;">
+                            <option value="135deg">135°</option>
+                            <option value="90deg">90°</option>
+                            <option value="180deg">180°</option>
+                            <option value="45deg">45°</option>
+                        </select>
+                    </div>
+                </div>
+                <button type="button" class="secondary-btn full-width" onclick="applyCustomGradientBuilder()">Apply Custom Gradient</button>
+            </div>
 
-            // Reset tab highlights
-            dmTab.classList.remove('active');
-            groupTab.classList.remove('active');
-            joinTab.classList.remove('active');
+            <!-- Category 3: Custom Wallpaper -->
+            <div id="settings-cat-wallpaper" class="settings-cat-panel">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Custom Wallpaper (Image/GIF URL)</label>
+                <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+                    <input type="text" id="wallpaper-url-input" placeholder="https://example.com/wallpaper.jpg" style="margin-bottom: 0;">
+                    <button type="button" class="secondary-btn" onclick="applyCustomWallpaper()">Apply</button>
+                </div>
+                <button type="button" class="secondary-btn full-width" onclick="document.getElementById('wallpaper-file-input').click()">Upload Wallpaper Image / GIF</button>
+                <input type="file" id="wallpaper-file-input" accept="image/*,.gif" style="display: none;" onchange="handleWallpaperUpload(event)">
+            </div>
 
-            if (type === 'dm') {
-                dmTab.classList.add('active');
-                label.innerText = "Recipient's Username";
-                input.placeholder = "e.g. @alex";
-                submitBtn.innerText = "Create";
-            } else if (type === 'group') {
-                groupTab.classList.add('active');
-                label.innerText = "Group Chat Name";
-                input.placeholder = "e.g. Dev Team";
-                submitBtn.innerText = "Create";
-            } else if (type === 'join') {
-                joinTab.classList.add('active');
-                label.innerText = "Pipeline Invite Code Token";
-                input.placeholder = "e.g. observable-group-dev-team";
-                submitBtn.innerText = "Join Pipeline";
-            }
-        }
-    </script>
+            <!-- Category 4: Notifications & Audio -->
+            <div id="settings-cat-notifications" class="settings-cat-panel">
+                <div class="settings-row-toggle">
+                    <span>Enable Desktop Notifications</span>
+                    <input type="checkbox" id="notif-toggle-input" onchange="toggleNotificationsPreference(this)">
+                </div>
+                <div class="settings-row-toggle">
+                    <span>Notify when a friend comes online</span>
+                    <input type="checkbox" id="notif-online-input">
+                </div>
+                <div class="settings-row-toggle">
+                    <span>Notify when someone updates profile</span>
+                    <input type="checkbox" id="notif-profile-input">
+                </div>
+                <div class="settings-row-toggle">
+                    <span>Notify when someone replies</span>
+                    <input type="checkbox" id="notif-reply-input" checked>
+                </div>
+                <div class="settings-row-toggle">
+                    <span>Notify when someone reacts</span>
+                    <input type="checkbox" id="notif-react-input" checked>
+                </div>
+
+                <hr class="modal-divider">
+                <div class="settings-row-toggle">
+                    <span>Notification Sound</span>
+                    <input type="checkbox" id="notif-sound-enabled" checked>
+                </div>
+                <select id="notif-sound-preset">
+                    <option value="chime">HubPipe Chime</option>
+                    <option value="pop">Soft Pop</option>
+                    <option value="ping">Alert Ping</option>
+                </select>
+                <button type="button" class="secondary-btn full-width" onclick="document.getElementById('notif-audio-file').click()">Import Custom Notification Audio</button>
+                <input type="file" id="notif-audio-file" accept="audio/*" style="display: none;" onchange="handleNotificationAudioImport(event)">
+            </div>
+
+            <!-- Category 5: Message Permissions -->
+            <div id="settings-cat-messages" class="settings-cat-panel">
+                <div class="settings-row-toggle">
+                    <span>Sensitive Content Filter</span>
+                    <input type="checkbox" id="msg-sensitive-filter" checked>
+                </div>
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Direct Message Permissions</label>
+                <select id="msg-dm-permission">
+                    <option value="everyone">Everyone</option>
+                    <option value="friends">Friends Only</option>
+                    <option value="nobody">No One</option>
+                </select>
+            </div>
+
+            <!-- Category 6: Microphone & Camera Permissions -->
+            <div id="settings-cat-permissions" class="settings-cat-panel">
+                <div class="settings-row-toggle">
+                    <span>Allow Microphone Access</span>
+                    <input type="checkbox" id="perm-mic-toggle" onchange="requestMediaPermission('audio', this)">
+                </div>
+                <div class="settings-row-toggle">
+                    <span>Allow Camera Access</span>
+                    <input type="checkbox" id="perm-cam-toggle" onchange="requestMediaPermission('video', this)">
+                </div>
+            </div>
+
+            <!-- Category 7: Custom Keybinds -->
+            <div id="settings-cat-keybinds" class="settings-cat-panel">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Toggle Left Sidebar Keybind</label>
+                <input type="text" id="keybind-sidebar-input" value="Ctrl+B">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Open Settings Keybind</label>
+                <input type="text" id="keybind-settings-input" value="Ctrl+,">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Go to Hub Home Keybind</label>
+                <input type="text" id="keybind-hub-input" value="Ctrl+H">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">Toggle Discover Keybind</label>
+                <input type="text" id="keybind-discover-input" value="Ctrl+D">
+            </div>
+
+            <!-- Category 8: Language -->
+            <div id="settings-cat-language" class="settings-cat-panel">
+                <label style="font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;">App Language</label>
+                <select id="app-language-select" onchange="applyLanguageSelection(this.value)">
+                    <option value="en">English</option>
+                    <option value="es">Español</option>
+                    <option value="fr">Français</option>
+                    <option value="de">Deutsch</option>
+                    <option value="pt">Português</option>
+                    <option value="ja">日本語</option>
+                    <option value="ar">العربية</option>
+                </select>
+            </div>
+
+            <!-- Category 9: Account -->
+            <div id="settings-cat-account" class="settings-cat-panel">
+                <div class="danger-zone">
+                    <button class="secondary-btn full-width" onclick="logOutApp()">Log Out</button>
+                    <button class="danger-btn full-width" onclick="deleteAccountApp()">Delete Account</button>
+                </div>
+            </div>
+
+            <div class="modal-actions" style="margin-top: 16px;">
+                <button class="secondary-btn" onclick="resetDefaultTheme()" style="margin-right: auto;">Reset Theme</button>
+                <button class="primary-btn" onclick="saveProfileChanges()">Save Changes</button>
+                <button class="secondary-btn" onclick="closeProfileModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="script.js"></script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-app.js";
 import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-analytics.js";
+import { getFirestore, doc, getDoc, setDoc, collection, getDocs } from "https://www.gstatic.com/firebasejs/12.15.0/firebase-firestore.js";
 import {
     getAuth,
     signInWithEmailAndPassword,
@@ -36,6 +37,64 @@ const MAX_SAVED_ACCOUNTS = 10;
 const app = initializeApp(firebaseConfig);
 const analytics = getAnalytics(app);
 const auth = getAuth(app);
+const db = getFirestore(app);
+
+// ---- Cloud sync: progress + discover groups follow the account across devices ----
+let cloudPushTimer = null;
+function isCloudUid(uid) { return uid && !String(uid).startsWith("local_") && !String(uid).startsWith("user_"); }
+function pushCloudState() {
+    const u = window.currentUser;
+    if (!u || !isCloudUid(u.uid)) return;
+    clearTimeout(cloudPushTimer);
+    cloudPushTimer = setTimeout(async () => {
+        try {
+            const strip = (v) => (typeof v === "string" && v.startsWith("data:") && v.length > 150000) ? "" : v;
+            const ts = Date.now();
+            await setDoc(doc(db, "users", u.uid), {
+                updated: ts,
+                profile: { name: u.name, tag: u.tag, pfp: strip(u.pfp), bio: u.bio || "", status: u.status || "Online", nameStyle: u.nameStyle || "normal", bannerColor: u.bannerColor || "#ff6600", bannerUrl: strip(u.bannerUrl || ""), memberSince: u.memberSince || "" },
+                rooms: JSON.stringify(window.activeRooms),
+                friends: JSON.stringify(window.friendsList),
+                requests: JSON.stringify(window.incomingFriendRequests),
+                muted: JSON.stringify(window.mutedServers),
+                channels: JSON.stringify(window.groupChannels),
+                theme: localStorage.getItem(getAccountStorageKey("theme")) || ""
+            }, { merge: true });
+            localStorage.setItem(getAccountStorageKey("cloudts"), String(ts));
+        } catch (e) { console.warn("Cloud save failed:", e); }
+    }, 1500);
+}
+async function pullCloudState() {
+    const u = window.currentUser;
+    if (!u || !isCloudUid(u.uid)) return;
+    try {
+        const snap = await getDoc(doc(db, "users", u.uid));
+        if (snap.exists()) {
+            const c = snap.data();
+            const localTs = Number(localStorage.getItem(getAccountStorageKey("cloudts")) || 0);
+            if ((c.updated || 0) > localTs) {
+                const j = (x, d) => { try { return JSON.parse(x); } catch (e) { return d; } };
+                if (c.rooms) window.activeRooms = j(c.rooms, window.activeRooms);
+                if (c.friends) window.friendsList = j(c.friends, window.friendsList);
+                if (c.requests) window.incomingFriendRequests = j(c.requests, window.incomingFriendRequests);
+                if (c.muted) window.mutedServers = j(c.muted, window.mutedServers);
+                if (c.channels) window.groupChannels = { ...window.groupChannels, ...j(c.channels, {}) };
+                if (c.profile) window.currentUser = { ...window.currentUser, ...c.profile, pfp: c.profile.pfp || window.currentUser.pfp, bannerUrl: c.profile.bannerUrl || window.currentUser.bannerUrl };
+                if (c.theme) { localStorage.setItem(getAccountStorageKey("theme"), c.theme); const t = j(c.theme, null); if (t) applyThemeColors(t.accent, t.sidebar, t.hubBg, t.mode || "dark"); }
+                localStorage.setItem(getAccountStorageKey("cloudts"), String(c.updated));
+                saveAccountState(true);
+                syncHeaderAndFooterProfile();
+            }
+        }
+        const groups = await getDocs(collection(db, "discoverGroups"));
+        groups.forEach(g => {
+            if (!window.discoverableGroups.some(x => x.id === g.id)) window.discoverableGroups.push(g.data());
+        });
+        localStorage.setItem("hubpipe_shared_discover_groups", JSON.stringify(window.discoverableGroups));
+        window.renderDiscoverCards?.();
+        window.renderHubState();
+    } catch (e) { console.warn("Cloud load failed (check Firestore rules):", e); }
+}
 
 setPersistence(auth, browserLocalPersistence).catch((err) => {
     console.error("Persistence setup error:", err);
@@ -174,6 +233,297 @@ const GIF_SUGGESTIONS = [
     { title: "Sad Cry", query: "sad cry", source: "giphy", url: "https://media.giphy.com/media/L95W4wv8nnb9K/giphy.gif" }
 ];
 
+window.knownUsers = {};
+window.groupMeta = {};
+const gmKey = (roomId) => encodeURIComponent(roomId);
+function emptyMeta() { return { emojis: [], stickers: [], tag: null }; }
+async function loadGroupMeta(roomId, force = false) {
+    if (!roomId || roomId.startsWith("observable-dm-")) return emptyMeta();
+    if (!force && window.groupMeta[roomId]) return window.groupMeta[roomId];
+    try {
+        const snap = await getDoc(doc(db, "groupMeta", gmKey(roomId)));
+        window.groupMeta[roomId] = snap.exists() ? { ...emptyMeta(), ...snap.data() } : emptyMeta();
+    } catch (e) { window.groupMeta[roomId] = window.groupMeta[roomId] || emptyMeta(); }
+    return window.groupMeta[roomId];
+}
+async function saveGroupMeta(roomId) {
+    const meta = window.groupMeta[roomId];
+    const me = window.currentUser;
+    if (!meta || !me) return false;
+    try {
+        await setDoc(doc(db, "groupMeta", gmKey(roomId)), { ...meta, ownerUid: meta.ownerUid || me.uid, ownerName: meta.ownerName || me.name, updated: Date.now() });
+    } catch (e) {
+        window.showCustomDialog("Couldn't save", "Saving to the cloud failed. Check your Firestore rules, or the file may be too big.");
+        return false;
+    }
+    if (drone) drone.publish({ room: SOCIAL_SYNC_ROOM, message: { type: "group-meta-update", roomId, from: me.name } });
+    return true;
+}
+function fileToSmallDataUrl(file, size, square) {
+    return new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onerror = rej;
+        r.onload = () => {
+            const img = new Image();
+            img.onerror = rej;
+            img.onload = () => {
+                const c = document.createElement("canvas");
+                const sw = img.width, sh = img.height;
+                if (square) {
+                    const m = Math.min(sw, sh);
+                    c.width = c.height = size;
+                    c.getContext("2d").drawImage(img, (sw - m) / 2, (sh - m) / 2, m, m, 0, 0, size, size);
+                } else {
+                    const k = Math.min(1, size / Math.max(sw, sh));
+                    c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+                    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+                }
+                res(c.toDataURL("image/webp", 0.85));
+            };
+            img.src = r.result;
+        };
+        r.readAsDataURL(file);
+    });
+}
+function getMyTag() { try { return JSON.parse(localStorage.getItem(getAccountStorageKey("grouptag")) || "null"); } catch (e) { return null; } }
+function renderTextWithEmoji(text, roomId) {
+    const html = linkify(text);
+    const list = window.groupMeta[roomId]?.emojis || [];
+    if (!list.length) return html;
+    return html.replace(/:([a-z0-9_]{2,32}):/gi, (m, n) => {
+        const e = list.find(x => x.name.toLowerCase() === n.toLowerCase());
+        return e ? `<img class="custom-emoji" src="${e.url}" alt=":${escapeHTML(e.name)}:" title=":${escapeHTML(e.name)}:">` : m;
+    });
+}
+window.requestSharedGroups = function(name) {
+    const box = document.getElementById("view-user-shared-groups");
+    if (box) box.innerText = "Looking up shared groups…";
+    if (drone && window.currentUser) drone.publish({ room: SOCIAL_SYNC_ROOM, message: { type: "groups-request", to: name, from: window.currentUser.name } });
+    setTimeout(() => { const b = document.getElementById("view-user-shared-groups"); if (b && b.innerText.startsWith("Looking")) b.innerText = "Couldn't load shared groups (they may be offline)."; }, 4000);
+};
+window.onGroupsResponse = function(p) {
+    const box = document.getElementById("view-user-shared-groups");
+    if (!box || normalizeHandle(activeProfileUsername) !== normalizeHandle(p.from)) return;
+    if (p.hidden) { box.innerText = "This user keeps their groups private."; return; }
+    const mine = window.activeRooms.filter(r => r.type !== "dm" && (p.groups || []).includes(r.id));
+    box.innerHTML = mine.length ? "<b>Groups in common:</b><br>" + mine.map(r => "• " + escapeHTML(r.name)).join("<br>") : "No groups in common.";
+};
+window.setGroupsPrivacy = function(v) { localStorage.setItem(getAccountStorageKey("groups-privacy"), v); };
+
+function openGroupAssets(mode, roomId) {
+    const meta = window.groupMeta[roomId] || (window.groupMeta[roomId] = emptyMeta());
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:99999;padding:16px;";
+    const box = document.createElement("div");
+    box.style.cssText = "background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--border,#333);border-radius:14px;padding:20px;max-width:440px;width:100%;max-height:86vh;overflow:auto;";
+    ov.appendChild(box);
+    const draw = () => {
+        if (mode === "tag") {
+            const t = meta.tag || {};
+            box.innerHTML = `<h3 style="margin:0 0 6px;">🏷️ Group tag</h3>
+                <p style="font-size:12px;opacity:.7;margin:0 0 12px;">A short name (2–4 characters) and an icon (recommended 512×512). Members can show it on their profile.</p>
+                <input id="gt-text" type="text" maxlength="4" placeholder="TAG" value="${escapeHTML(t.text || "")}" style="width:100%;box-sizing:border-box;margin-bottom:10px;text-transform:uppercase;">
+                <input id="gt-file" type="file" accept="image/*" style="margin-bottom:10px;">
+                <div id="gt-prev" style="margin-bottom:12px;">${t.icon ? `<img src="${t.icon}" style="width:48px;height:48px;border-radius:10px;vertical-align:middle;"> <span class="msg-tag">${escapeHTML(t.text || "")}</span>` : ""}</div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;"><button type="button" class="secondary-btn" data-act="close">Close</button><button type="button" class="primary-btn" data-act="save">Save tag</button></div>`;
+            box.querySelector("#gt-file").onchange = async (e) => {
+                const f = e.target.files[0]; if (!f) return;
+                meta.tag = { ...(meta.tag || {}), icon: await fileToSmallDataUrl(f, 128, true) };
+                box.querySelector("#gt-prev").innerHTML = `<img src="${meta.tag.icon}" style="width:48px;height:48px;border-radius:10px;">`;
+            };
+        } else {
+            const key = mode === "emoji" ? "emojis" : "stickers";
+            const cap = mode === "emoji" ? 25 : 12;
+            box.innerHTML = `<h3 style="margin:0 0 6px;">${mode === "emoji" ? "😀 Group emojis" : "🖼️ Group stickers"} (${meta[key].length}/${cap})</h3>
+                <p style="font-size:12px;opacity:.7;margin:0 0 12px;">${mode === "emoji" ? "Use them in chat by typing :name:" : "Members send them from the emoji picker → Stickers."}</p>
+                <div style="display:flex;gap:8px;margin-bottom:12px;"><input id="ga-name" type="text" placeholder="name (letters/numbers/_)" style="flex:1;min-width:0;"><input id="ga-file" type="file" accept="image/*" style="max-width:130px;"></div>
+                <button type="button" class="primary-btn" data-act="add" style="margin-bottom:12px;">Add</button>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;">${meta[key].map(x => `<div style="text-align:center;font-size:11px;"><img src="${x.url}" style="width:${mode === "emoji" ? 40 : 72}px;height:${mode === "emoji" ? 40 : 72}px;object-fit:contain;"><br>${escapeHTML(x.name)}<br><a href="#" data-act="del" data-id="${x.id}" style="color:#ff5c5c;">remove</a></div>`).join("") || "<i style='opacity:.6'>Nothing yet.</i>"}</div>
+                <div style="text-align:right;margin-top:14px;"><button type="button" class="secondary-btn" data-act="close">Close</button></div>`;
+        }
+    };
+    ov.onclick = async (ev) => {
+        const act = ev.target.dataset?.act;
+        if (ev.target === ov || act === "close") { ov.remove(); return; }
+        if (!act) return;
+        ev.preventDefault();
+        if (act === "save") {
+            const text = box.querySelector("#gt-text").value.trim().toUpperCase();
+            if (text.length < 2 || !meta.tag?.icon) { window.showCustomDialog("Group tag", "Enter a 2–4 character name and choose an icon."); return; }
+            meta.tag = { text, icon: meta.tag.icon };
+            if (await saveGroupMeta(roomId)) { ov.remove(); window.showCustomDialog("Group tag saved", "Members can now wear it from Group Settings."); }
+        } else if (act === "add") {
+            const key = mode === "emoji" ? "emojis" : "stickers", cap = mode === "emoji" ? 25 : 12;
+            const name = box.querySelector("#ga-name").value.trim().replace(/[^a-z0-9_]/gi, "").slice(0, 32);
+            const f = box.querySelector("#ga-file").files[0];
+            if (!f || name.length < 2) { window.showCustomDialog("Add", "Pick an image and a name with at least 2 letters/numbers."); return; }
+            if (meta[key].length >= cap) { window.showCustomDialog("Limit reached", `Up to ${cap} allowed.`); return; }
+            if (meta[key].some(x => x.name.toLowerCase() === name.toLowerCase())) { window.showCustomDialog("Name taken", "Pick a different name."); return; }
+            meta[key].push({ id: `a${Date.now()}`, name, url: await fileToSmallDataUrl(f, mode === "emoji" ? 96 : 256, false) });
+            if (await saveGroupMeta(roomId)) draw();
+        } else if (act === "del") {
+            const key = mode === "emoji" ? "emojis" : "stickers";
+            meta[key] = meta[key].filter(x => x.id !== ev.target.dataset.id);
+            if (await saveGroupMeta(roomId)) draw();
+        }
+    };
+    draw();
+    document.body.appendChild(ov);
+}
+window.openGroupSettings = async function() {
+    const roomId = window.currentRoomId;
+    const g = window.activeRooms.find(r => r.id === roomId);
+    if (!g || g.type === "dm") return;
+    const meta = await Promise.race([loadGroupMeta(roomId), new Promise(r => setTimeout(() => r(window.groupMeta[roomId] || emptyMeta()), 2500))]);
+    const myTag = getMyTag();
+    const wearing = myTag?.roomId === roomId;
+    const owner = isOwnerOf(g);
+    const muted = window.mutedServers.includes(roomId);
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:99999;padding:16px;";
+    ov.innerHTML = `<div style="background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--border,#333);border-radius:14px;padding:20px;max-width:400px;width:100%;">
+        <h3 style="margin:0 0 4px;">⚙️ ${escapeHTML(g.name)}</h3>
+        <p style="font-size:12px;opacity:.7;margin:0 0 14px;">Owner: ${g.ownerName ? "@" + escapeHTML(g.ownerName) : "unknown"} · ${escapeHTML(g.visibility || "private")} group</p>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+            <button type="button" class="secondary-btn" data-act="mute">${muted ? "🔔 Unmute notifications" : "🔕 Mute notifications"}</button>
+            <button type="button" class="secondary-btn" data-act="copy">📋 Copy group ID</button>
+            ${owner ? '<button type="button" class="secondary-btn" data-act="edit">✏️ Edit name, icon & channels</button><button type="button" class="secondary-btn" data-act="a-emoji">😀 Manage group emojis</button><button type="button" class="secondary-btn" data-act="a-sticker">🖼️ Manage group stickers</button><button type="button" class="secondary-btn" data-act="a-tag">🏷️ Set group tag</button>' : ""}
+            ${meta.tag?.text ? `<button type="button" class="secondary-btn" data-act="wear">${wearing ? "🚫 Remove my tag" : `🏷️ Wear tag [${escapeHTML(meta.tag.text)}]`}</button>` : ""}
+            <button type="button" class="secondary-btn" data-act="leave" style="color:#ff5c5c;">🚪 Leave group</button>
+            <button type="button" class="primary-btn" data-act="close">Close</button>
+        </div></div>`;
+    ov.onclick = (ev) => {
+        const act = ev.target.dataset?.act;
+        if (act === "mute") {
+            window.mutedServers = muted ? window.mutedServers.filter(x => x !== roomId) : [...window.mutedServers, roomId];
+            saveAccountState();
+        } else if (act === "copy") navigator.clipboard?.writeText(roomId);
+        else if (act === "a-emoji") { ov.remove(); openGroupAssets("emoji", roomId); return; }
+        else if (act === "a-sticker") { ov.remove(); openGroupAssets("sticker", roomId); return; }
+        else if (act === "a-tag") { ov.remove(); openGroupAssets("tag", roomId); return; }
+        else if (act === "wear") {
+            if (wearing) localStorage.removeItem(getAccountStorageKey("grouptag"));
+            else localStorage.setItem(getAccountStorageKey("grouptag"), JSON.stringify({ roomId, text: meta.tag.text }));
+            afterProfileChange(window.currentUser.name);
+        }
+        else if (act === "edit") { ov.remove(); window.openServerEditorModal(); return; }
+        else if (act === "leave") {
+            if (!confirm(`Leave ${g.name}?`)) return;
+            window.activeRooms = window.activeRooms.filter(r => r.id !== roomId);
+            saveAccountState(); window.renderHubState(); window.openHubView();
+        }
+        if (act || ev.target === ov) ov.remove();
+    };
+    document.body.appendChild(ov);
+};
+const SENSITIVE_PATTERNS = [/\bkill\s+yourself\b/i, /\bkys\b/i, /\bsend\s+nudes?\b/i, /\bnudes?\b/i, /\bporn\w*\b/i, /\brape\b/i, /\bi('| a)?ll\s+kill\s+you\b/i, /\bgore\b/i, /\bsex\s*(video|tape|chat)\b/i];
+const sensitiveWarned = new Set();
+function isSensitiveFilterOn() { return localStorage.getItem("hubpipe_sensitive_filter") !== "off"; }
+window.toggleSensitiveFilter = function() {
+    localStorage.setItem("hubpipe_sensitive_filter", isSensitiveFilterOn() ? "off" : "on");
+    window.showCustomDialog("Sensitive content filter", isSensitiveFilterOn() ? "Filter is ON." : "Filter is OFF.");
+};
+function checkSensitiveContent(authorName, text) {
+    if (!isSensitiveFilterOn() || !text) return false;
+    if (!SENSITIVE_PATTERNS.some(p => p.test(text))) return false;
+    const h = normalizeHandle(authorName);
+    if (sensitiveWarned.has(h) || isBlocked(authorName)) return true;
+    sensitiveWarned.add(h);
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:99999;padding:16px;";
+    ov.innerHTML = `<div style="background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--border,#333);border-radius:14px;padding:20px;max-width:380px;width:100%;">
+        <h3 style="margin:0 0 10px;">⚠️ Sensitive content</h3>
+        <p style="font-size:13px;margin:0 0 14px;">@${escapeHTML(authorName)} sent a message that may contain inappropriate content. It has been blurred. Do you want to block this person?</p>
+        <div style="display:flex;gap:8px;justify-content:flex-end;"><button type="button" class="secondary-btn" data-act="no">Not now</button><button type="button" class="primary-btn" data-act="yes">Block @${escapeHTML(authorName)}</button></div></div>`;
+    ov.onclick = (ev) => {
+        const act = ev.target.dataset?.act;
+        if (act === "yes") window.toggleBlockUser(authorName);
+        if (act || ev.target === ov) ov.remove();
+    };
+    document.body.appendChild(ov);
+    return true;
+}
+function getBlocked() { try { return JSON.parse(localStorage.getItem(getAccountStorageKey("blocked")) || "[]"); } catch (e) { return []; } }
+function isBlocked(name) { return getBlocked().includes(normalizeHandle(name)); }
+function isOwnerOf(group) {
+    return !group?.ownerName || normalizeHandle(group.ownerName) === normalizeHandle(window.currentUser?.name);
+}
+function renameDmRoom(oldId, newId) {
+    if (oldId === newId) return false;
+    const r = window.activeRooms.find(x => x.id === oldId);
+    if (r) r.id = newId;
+    if (window.roomMessages[oldId]) {
+        window.roomMessages[newId] = [...(window.roomMessages[newId] || []), ...window.roomMessages[oldId]];
+        delete window.roomMessages[oldId];
+    }
+    if (window.currentRoomId === oldId) window.currentRoomId = newId;
+    return Boolean(r);
+}
+function afterProfileChange(oldName) {
+    const me = window.currentUser;
+    if (!me) return;
+    const renamed = oldName && normalizeHandle(oldName) !== normalizeHandle(me.name);
+    if (renamed) {
+        window.friendsList.forEach(f => renameDmRoom(getCanonicalDmRoomId(oldName, f.name), getCanonicalDmRoomId(me.name, f.name)));
+        [...window.activeRooms, ...window.discoverableGroups].forEach(g => {
+            if (g.ownerName && normalizeHandle(g.ownerName) === normalizeHandle(oldName)) g.ownerName = me.name;
+        });
+    }
+    window.pendingProfileBroadcast = { oldName: oldName || me.name };
+    saveAccountState();
+    window.renderHubState();
+    initScaledrone(me);
+}
+function applyProfileUpdate(oldName, u) {
+    const me = window.currentUser;
+    if (!me || !u?.name) return;
+    window.knownUsers[normalizeHandle(u.name)] = u;
+    const renamed = normalizeHandle(oldName) !== normalizeHandle(u.name);
+    const f = window.friendsList.find(x => normalizeHandle(x.name) === normalizeHandle(oldName));
+    if (f) {
+        Object.assign(f, { name: u.name, tag: u.tag || f.tag, pfp: u.pfp || f.pfp, status: u.status, bio: u.bio, bannerColor: u.bannerColor, bannerUrl: u.bannerUrl });
+        const oldId = getCanonicalDmRoomId(me.name, oldName), newId = getCanonicalDmRoomId(me.name, u.name);
+        const wasCurrent = window.currentRoomId === oldId;
+        if (renamed) renameDmRoom(oldId, newId);
+        const dm = window.activeRooms.find(r => r.id === newId);
+        if (dm) { dm.name = `@${f.name} ${f.tag}`; dm.icon = f.pfp; dm.desc = `Direct Message with @${f.name}`; }
+        if (renamed && wasCurrent) window.switchRoom(newId);
+    }
+    if (renamed) [...window.activeRooms, ...window.discoverableGroups].forEach(g => {
+        if (g.ownerName && normalizeHandle(g.ownerName) === normalizeHandle(oldName)) g.ownerName = u.name;
+    });
+    saveAccountState();
+    window.renderHubState();
+}
+function linkify(text) {
+    return escapeHTML(text).replace(/\b(https?:\/\/[^\s<]+)/gi, (m) => {
+        const url = m.replace(/[.,!?)]+$/, ""), tail = m.slice(url.length);
+        return `<a href="#" class="msg-link" data-url="${url}">${url}</a>${tail}`;
+    });
+}
+document.addEventListener("click", (e) => {
+    const a = e.target.closest?.(".msg-link");
+    if (!a) return;
+    e.preventDefault();
+    const url = a.dataset.url.replace(/&amp;/g, "&");
+    let host = url, secure = false;
+    try { const u = new URL(url); host = u.hostname; secure = u.protocol === "https:"; } catch (err) {}
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:99999;padding:16px;";
+    ov.innerHTML = `<div style="background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--border,#333);border-radius:14px;padding:20px;max-width:420px;width:100%;">
+        <h3 style="margin:0 0 10px;">Are you sure?</h3>
+        <p style="margin:0 0 6px;font-size:13px;">You are about to leave HubPipe and open:</p>
+        <div style="font-size:13px;word-break:break-all;background:rgba(127,127,127,.15);padding:8px;border-radius:8px;">${escapeHTML(url)}</div>
+        <p style="font-size:12px;margin:8px 0;opacity:.8;">Site: <b>${escapeHTML(host)}</b> · ${secure ? "🔒 Secure (https)" : "⚠️ Not secure (http)"}<br>Only continue if you trust the person who sent this link.</p>
+        <div style="display:flex;gap:8px;justify-content:flex-end;"><button type="button" class="secondary-btn" data-act="no">Cancel</button><button type="button" class="primary-btn" data-act="yes">Open link</button></div></div>`;
+    ov.onclick = (ev) => {
+        const act = ev.target.dataset?.act;
+        if (act === "yes") window.open(url, "_blank", "noopener,noreferrer");
+        if (act || ev.target === ov) ov.remove();
+    };
+    document.body.appendChild(ov);
+});
+
 function escapeHTML(str) {
     const div = document.createElement("div");
     div.innerText = str ?? "";
@@ -220,8 +570,9 @@ window.closeCustomDialog = function() {
 };
 
 // ================= STORAGE & ACCOUNT STATE =================
-function saveAccountState() {
+function saveAccountState(skipCloud) {
     if (!window.currentUser) return;
+    if (skipCloud !== true) pushCloudState();
     localStorage.setItem(getAccountStorageKey("rooms"), JSON.stringify(window.activeRooms));
     localStorage.setItem(getAccountStorageKey("friends"), JSON.stringify(window.friendsList));
     localStorage.setItem(getAccountStorageKey("requests"), JSON.stringify(window.incomingFriendRequests));
@@ -379,10 +730,35 @@ onAuthStateChanged(auth, (firebaseUser) => {
         syncHeaderAndFooterProfile();
         window.renderHubState();
         initScaledrone(window.currentUser);
+        pullCloudState();
     }
 });
 
+document.addEventListener("keydown", (e) => {
+    const t = e.target;
+    if (t && t.id === "message-input" && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        t.form?.requestSubmit();
+    }
+});
+document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t && t.id === "message-input") { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 140) + "px"; }
+});
+
 window.addEventListener("DOMContentLoaded", () => {
+    const editBtn = document.getElementById("edit-server-btn");
+    if (editBtn && !document.getElementById("group-settings-btn")) {
+        const b = document.createElement("button");
+        b.type = "button"; b.id = "group-settings-btn"; b.className = editBtn.className; b.style.display = "none";
+        b.innerText = "⚙️ Group Settings"; b.onclick = () => window.openGroupSettings();
+        editBtn.insertAdjacentElement("afterend", b);
+    }
+    setupShortcutsUI();
+    const bioInp = document.getElementById("own-profile-bio");
+    if (bioInp && !document.getElementById("own-groups-privacy")) {
+        bioInp.insertAdjacentHTML("afterend", `<label style="font-size:12px;color:#aaaaaa;display:block;margin:10px 0 6px;">Who can see which groups we share</label><select id="own-groups-privacy" onchange="setGroupsPrivacy(this.value)"><option value="everyone">Everyone</option><option value="friends">Friends only</option><option value="nobody">Nobody (private)</option></select>`);
+    }
     document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
     document.getElementById("landing-screen").classList.add("active");
     enforceCompactSettingsButton();
@@ -400,6 +776,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
     renderEmojiCategories();
     renderEmojiGrid();
+    loadFullEmojiSet();
     renderGifResults(GIF_SUGGESTIONS);
 });
 
@@ -687,6 +1064,7 @@ function enterChatApp(user, existingTag = null) {
     window.renderHubState();
     window.renderSavedAccountsList();
     initScaledrone(window.currentUser);
+    pullCloudState();
 
     setTimeout(() => {
         document.getElementById("loading-screen").classList.remove("active");
@@ -761,29 +1139,8 @@ window.addSavedAccount = function() {
         window.showCustomDialog("Account Limit Reached", `You can only save up to ${MAX_SAVED_ACCOUNTS} accounts.`);
         return;
     }
-    const input = document.getElementById("new-account-username");
-    let rawName = (input?.value || "").trim().replace(/^@/, "");
-    if (!rawName) {
-        rawName = `User${Math.floor(100 + Math.random() * 900)}`;
-    }
-
-    const handle = normalizeHandle(rawName);
-    if (window.savedAccounts.some(a => normalizeHandle(a.name) === handle)) {
-        window.showCustomDialog("Already Added", `@${rawName} is already in your saved accounts.`);
-        return;
-    }
-
-    const newAcc = {
-        uid: `local_${handle}`,
-        name: rawName,
-        tag: "#" + Math.floor(1000 + Math.random() * 9000),
-        pfp: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(rawName)}`,
-        status: "Online"
-    };
-
-    registerSavedAccount(newAcc);
-    if (input) input.value = "";
-    window.showCustomDialog("Account Added", `Added @${rawName} (${window.savedAccounts.length}/${MAX_SAVED_ACCOUNTS}). Click Switch to sign in.`);
+    if (window.currentUser) saveAccountState();
+    window.openAuthScreen("login");
 };
 
 window.switchToSavedAccount = function(accountName) {
@@ -830,7 +1187,12 @@ function initScaledrone(userObj) {
             tag: userObj.tag,
             pfp: userObj.pfp,
             status: userObj.status || "Online",
-            bio: userObj.bio || ""
+            bio: userObj.bio || "",
+            bannerColor: userObj.bannerColor || "#ff6600",
+            bannerUrl: (userObj.bannerUrl && userObj.bannerUrl.length < 500) ? userObj.bannerUrl : "",
+            memberSince: userObj.memberSince || "",
+            tagRoom: getMyTag()?.roomId || "",
+            tagText: getMyTag()?.text || ""
         }
     });
 
@@ -840,6 +1202,8 @@ function initScaledrone(userObj) {
             return;
         }
 
+        const myPub = window.pendingProfileBroadcast;
+        window.pendingProfileBroadcast = null;
         discoverDroneRoom = drone.subscribe(DISCOVER_SYNC_ROOM);
         discoverDroneRoom.on("data", (payload) => {
             if (payload?.type === "discover-group" && payload.group) {
@@ -852,10 +1216,41 @@ function initScaledrone(userObj) {
             }
         });
 
+        if (myPub && window.currentUser) {
+            const me = window.currentUser;
+            drone.publish({ room: SOCIAL_SYNC_ROOM, message: { type: "profile-update", oldName: myPub.oldName, user: { name: me.name, tag: me.tag, pfp: (me.pfp || "").length < 100000 ? me.pfp : "", status: me.status || "Online", bio: me.bio || "", bannerColor: me.bannerColor, bannerUrl: (me.bannerUrl || "").length < 100000 ? me.bannerUrl : "", tagRoom: getMyTag()?.roomId || "", tagText: getMyTag()?.text || "" } } });
+            if (window.currentRoomId) subscribeToRoom(window.currentRoomId);
+        }
         socialDroneRoom = drone.subscribe(SOCIAL_SYNC_ROOM);
         socialDroneRoom.on("data", (payload) => {
             if (!payload || !window.currentUser) return;
             const myHandle = normalizeHandle(window.currentUser.name);
+
+            if (payload.type === "server-update" || payload.type === "channels-update") {
+                const gid = payload.group?.id || payload.roomId;
+                const g = window.activeRooms.find(r => r.id === gid) || window.discoverableGroups.find(x => x.id === gid);
+                if (g?.ownerName && normalizeHandle(g.ownerName) !== normalizeHandle(payload.from)) return;
+            }
+            if (payload.type === "groups-request" && normalizeHandle(payload.to) === myHandle) {
+                const mode = localStorage.getItem(getAccountStorageKey("groups-privacy")) || "friends";
+                const isFriend = window.friendsList.some(f => normalizeHandle(f.name) === normalizeHandle(payload.from));
+                const ok = mode === "everyone" || (mode === "friends" && isFriend);
+                drone.publish({ room: SOCIAL_SYNC_ROOM, message: { type: "groups-response", to: payload.from, from: window.currentUser.name, hidden: !ok, groups: ok ? window.activeRooms.filter(r => r.type !== "dm").map(r => r.id) : [] } });
+                return;
+            }
+            if (payload.type === "groups-response" && normalizeHandle(payload.to) === myHandle) { window.onGroupsResponse(payload); return; }
+            if (payload.type === "group-meta-update" && payload.roomId) {
+                if (window.groupMeta[payload.roomId] || window.currentRoomId === payload.roomId) {
+                    loadGroupMeta(payload.roomId, true).then(() => { if (window.currentRoomId === payload.roomId) { renderSavedRoomHistory(payload.roomId); renderEmojiGrid(); } });
+                }
+                return;
+            }
+            if (payload.type === "call-invite") { window.handleCallInvite(payload); return; }
+            if (payload.type === "profile-update" && payload.user) {
+                applyProfileUpdate(payload.oldName, payload.user);
+                return;
+            }
+            if ((payload.type === "friend-request") && isBlocked(payload.from?.name)) return;
 
             if (payload.type === "friend-request" && normalizeHandle(payload.to) === myHandle) {
                 const alreadyIncoming = window.incomingFriendRequests.some(r => normalizeHandle(r.name) === normalizeHandle(payload.from.name));
@@ -914,6 +1309,7 @@ function recordAndRenderMessage(targetRoomId, msgData, isOwnMessage = false) {
         fileUrl: msgData.fileUrl || null,
         codeText: msgData.codeText ?? null,
         fileSizeLabel: msgData.fileSizeLabel || null,
+        tagText: msgData.tagText || null,
         pinned: Boolean(msgData.pinned),
         reactions: msgData.reactions || [],
         time: msgData.time
@@ -977,6 +1373,15 @@ function appendMessageToLog(msgData) {
         attachmentHTML = `<img class="msg-gif ${spoilerClass}" src="${escapeHTML(msgData.gif)}" alt="GIF" onclick="if(!this.classList.contains('spoiler-blur')||this.classList.contains('revealed'))openFilePreviewById('${escapeHTML(msgData.id)}');else this.classList.add('revealed');">`;
     } else if (msgData.imageData) {
         attachmentHTML = `<img class="msg-image-attachment ${spoilerClass}" src="${escapeHTML(msgData.imageData)}" alt="${escapeHTML(msgData.fileName || "Uploaded image")}" onclick="if(!this.classList.contains('spoiler-blur')||this.classList.contains('revealed'))openFilePreviewById('${escapeHTML(msgData.id)}');else this.classList.add('revealed');">`;
+    } else if (msgData.fileName && msgData.fileUrl && /^(video|audio)\//.test(msgData.fileMime || "")) {
+        const tag = msgData.fileMime.startsWith("video") ? "video" : "audio";
+        attachmentHTML = `<${tag} controls preload="metadata" class="msg-embed-media ${spoilerClass}" src="${escapeHTML(msgData.fileUrl)}" style="max-width:100%;max-height:320px;border-radius:10px;"></${tag}>`;
+    } else if (msgData.fileName && msgData.fileUrl && (msgData.fileMime === "application/pdf" || /\.pdf$/i.test(msgData.fileName))) {
+        attachmentHTML = `<iframe class="msg-embed-pdf ${spoilerClass}" src="${escapeHTML(msgData.fileUrl)}" style="width:100%;max-width:520px;height:320px;border:none;border-radius:10px;background:#fff;"></iframe>
+            <div class="msg-file-card" onclick="openFilePreviewById('${escapeHTML(msgData.id)}')"><span>📄</span><span>${escapeHTML(msgData.fileName)}</span></div>`;
+    } else if (msgData.fileName && msgData.codeText) {
+        attachmentHTML = `<pre class="preview-code-block" style="max-height:220px;overflow:auto;max-width:100%;">${escapeHTML(msgData.codeText.slice(0, 4000))}${msgData.codeText.length > 4000 ? "\n…" : ""}</pre>
+            <div class="msg-file-card" onclick="openFilePreviewById('${escapeHTML(msgData.id)}')"><span>📄</span><span>${escapeHTML(msgData.fileName)}</span></div>`;
     } else if (msgData.fileName) {
         attachmentHTML = `
             <div class="msg-file-card ${spoilerClass}" onclick="if(!this.classList.contains('spoiler-blur')||this.classList.contains('revealed'))openFilePreviewById('${escapeHTML(msgData.id)}');else this.classList.add('revealed');">
@@ -995,12 +1400,13 @@ function appendMessageToLog(msgData) {
         <div class="msg-content-block">
             <div class="msg-author-time">
                 <span class="msg-name" onclick="openUserProfileModal('${escapeHTML(msgData.authorName)}')">@${escapeHTML(msgData.authorName)}</span>
+                ${msgData.tagText ? `<span class="msg-tag">${escapeHTML(msgData.tagText)}</span>` : ""}
                 <span class="msg-timestamp">${escapeHTML(msgData.time)}</span>
                 ${msgData.pinned ? '<span style="font-size:11px; color:var(--primary);">📌 Pinned</span>' : ""}
                 ${msgData.spoiler ? '<span style="font-size:11px; color:var(--text-muted);">🙈 Spoiler</span>' : ""}
             </div>
             ${replyHTML}
-            ${msgData.text ? `<div class="msg-text-body ${spoilerClass}"${spoilerClickAttr}>${escapeHTML(msgData.text)}</div>` : ""}
+            ${msgData.text ? `<div class="msg-text-body ${spoilerClass}"${spoilerClickAttr}>${renderTextWithEmoji(msgData.text, window.currentRoomId)}</div>` : ""}
             ${attachmentHTML}
             ${reactionsHTML}
         </div>
@@ -1029,6 +1435,7 @@ function subscribeToRoom(roomId) {
     room = drone.subscribe(subscribedRoomId);
 
     room.on("members", members => {
+        members.forEach(m => { if (m.clientData?.name) window.knownUsers[normalizeHandle(m.clientData.name)] = m.clientData; });
         if (window.currentRoomId === subscribedRoomId) {
             renderMembersSidebar(members);
         }
@@ -1038,6 +1445,9 @@ function subscribeToRoom(roomId) {
         const authorName = member?.clientData?.name || (typeof payload === "object" && payload.senderName) || "HubPipe";
         const authorPfp = member?.clientData?.pfp || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(authorName)}`;
         const isMe = window.currentUser && normalizeHandle(authorName) === normalizeHandle(window.currentUser.name);
+        if (member?.clientData?.name) window.knownUsers[normalizeHandle(authorName)] = member.clientData;
+        if (!isMe && isBlocked(authorName)) return;
+        if (!isMe && window.currentUser?.status === "Do Not Disturb") return;
 
         const textContent = typeof payload === "string" ? payload : (payload.text || "");
         const gifUrl = typeof payload === "object" ? (payload.gif || null) : null;
@@ -1045,6 +1455,8 @@ function subscribeToRoom(roomId) {
         const fileName = typeof payload === "object" ? (payload.fileName || null) : null;
         const fileUrl = typeof payload === "object" ? (payload.fileUrl || imageData || gifUrl || null) : null;
         const fileSizeLabel = typeof payload === "object" ? (payload.fileSizeLabel || null) : null;
+        const fileMime = typeof payload === "object" ? (payload.fileMime || "") : "";
+        const codeText = typeof payload === "object" ? (payload.codeText ?? null) : null;
         const replyTo = typeof payload === "object" ? (payload.replyTo || null) : null;
         const spoiler = typeof payload === "object" ? Boolean(payload.spoiler) : false;
         const msgId = typeof payload === "object" && payload.id ? payload.id : null;
@@ -1059,18 +1471,22 @@ function subscribeToRoom(roomId) {
         );
         if (alreadySaved) return;
 
+        const flagged = !isMe && checkSensitiveContent(authorName, textContent);
         recordAndRenderMessage(subscribedRoomId, {
             id: msgId || undefined,
             authorName,
             authorPfp,
             text: textContent,
             replyTo,
-            spoiler,
+            spoiler: spoiler || flagged,
             gif: gifUrl,
             imageData,
             fileName,
             fileUrl,
+            fileMime,
+            codeText,
             fileSizeLabel,
+            tagText: member?.clientData?.tagText || null,
             time: timeStr
         }, isMe);
 
@@ -1317,14 +1733,18 @@ window.switchRoom = function(roomId) {
     }
 
     const isGroup = targetRoom.type !== "dm";
-    document.getElementById("add-channel-btn").style.display = isGroup ? "inline-flex" : "none";
-    document.getElementById("add-voice-btn").style.display = isGroup ? "inline-flex" : "none";
-    document.getElementById("edit-server-btn").style.display = isGroup ? "inline-flex" : "none";
+    const canEdit = isGroup && isOwnerOf(targetRoom);
+    document.getElementById("add-channel-btn").style.display = canEdit ? "inline-flex" : "none";
+    document.getElementById("add-voice-btn").style.display = canEdit ? "inline-flex" : "none";
+    document.getElementById("edit-server-btn").style.display = canEdit ? "inline-flex" : "none";
     renderGroupChannelsStrip(roomId, isGroup);
+    const gsBtn = document.getElementById("group-settings-btn");
+    if (gsBtn) gsBtn.style.display = isGroup ? "inline-flex" : "none";
 
     window.cancelReply();
     window.clearStagedAttachment();
     renderSavedRoomHistory(roomId);
+    loadGroupMeta(roomId).then(() => { if (window.currentRoomId === roomId) { renderSavedRoomHistory(roomId); renderEmojiGrid(); } });
 
     document.getElementById("right-sidebar-title").innerText = isGroup ? "List of Chat Members" : "Direct Message";
     document.getElementById("right-friends-empty").style.display = "none";
@@ -1373,8 +1793,10 @@ function renderGroupChannelsStrip(roomId, isGroup) {
         btn.className = "channel-pill";
         btn.innerText = ch.name;
         btn.onclick = () => {
-            if (ch.kind === "voice") {
-                window.startCallSession(ch.name);
+            if (["voice", "video", "stream"].includes(ch.kind)) {
+                window.startCallSession(ch.name, ch.kind);
+            } else if (ch.kind === "announcement") {
+                window.showCustomDialog("Announcement Channel", `${ch.name}: only the group owner can post announcements here.`);
             } else {
                 window.showCustomDialog("Channel Switched", `Viewing ${ch.name}`);
             }
@@ -1390,6 +1812,7 @@ function broadcastChannels(roomId) {
             room: SOCIAL_SYNC_ROOM,
             message: {
                 type: "channels-update",
+                from: window.currentUser?.name,
                 roomId,
                 channels: window.groupChannels[roomId] || []
             }
@@ -1397,33 +1820,50 @@ function broadcastChannels(roomId) {
     }
 }
 
-window.addGroupChannel = function() {
-    const roomId = window.currentRoomId;
-    if (!roomId) return;
-    const chName = prompt("Enter new text channel name:");
-    if (!chName || !chName.trim()) return;
-    if (!window.groupChannels[roomId]) window.groupChannels[roomId] = [];
-    window.groupChannels[roomId].push({ id: `ch-${Date.now()}`, name: `# ${chName.trim().replace(/^#\s*/, "")}`, kind: "text" });
-    broadcastChannels(roomId);
-    renderGroupChannelsStrip(roomId, true);
+const CHANNEL_TYPES = {
+    text: { icon: "#", label: "Text" },
+    announcement: { icon: "📢", label: "Announcement (owner posts only)" },
+    voice: { icon: "🔊", label: "Call" },
+    video: { icon: "🎥", label: "Video Call" },
+    stream: { icon: "🖥️", label: "Stream / Screen Share" }
 };
-
-window.addGroupVoiceChannel = function() {
+function openChannelCreator(defaultKind = "text") {
     const roomId = window.currentRoomId;
-    if (!roomId) return;
-    const vName = prompt("Enter new voice channel name:");
-    if (!vName || !vName.trim()) return;
-    if (!window.groupChannels[roomId]) window.groupChannels[roomId] = [];
-    window.groupChannels[roomId].push({ id: `vc-${Date.now()}`, name: `🔊 ${vName.trim().replace(/^🔊\s*/, "")}`, kind: "voice" });
-    broadcastChannels(roomId);
-    renderGroupChannelsStrip(roomId, true);
-};
+    const room = window.activeRooms.find(r => r.id === roomId);
+    if (!roomId || !isOwnerOf(room)) return;
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:99999;padding:16px;";
+    ov.innerHTML = `<div style="background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--border,#333);border-radius:14px;padding:20px;max-width:380px;width:100%;">
+        <h3 style="margin:0 0 12px;">Add Channel</h3>
+        <label style="font-size:12px;opacity:.7;">Channel type</label>
+        <select id="new-channel-kind" style="width:100%;margin:4px 0 12px;">${Object.entries(CHANNEL_TYPES).map(([k, v]) => `<option value="${k}" ${k === defaultKind ? "selected" : ""}>${v.icon} ${v.label}</option>`).join("")}</select>
+        <label style="font-size:12px;opacity:.7;">Channel name</label>
+        <input type="text" id="new-channel-name" placeholder="e.g. general" style="width:100%;box-sizing:border-box;margin:4px 0 14px;">
+        <div style="display:flex;gap:8px;justify-content:flex-end;"><button type="button" class="secondary-btn" data-act="no">Cancel</button><button type="button" class="primary-btn" data-act="yes">Create</button></div></div>`;
+    ov.onclick = (ev) => {
+        const act = ev.target.dataset?.act;
+        if (act === "yes") {
+            const kind = ov.querySelector("#new-channel-kind").value;
+            const name = ov.querySelector("#new-channel-name").value.trim().replace(/^[#🔊📢🎥🖥️\s]+/u, "");
+            if (!name) return;
+            if (!window.groupChannels[roomId]) window.groupChannels[roomId] = [];
+            window.groupChannels[roomId].push({ id: `ch-${Date.now()}`, name: `${CHANNEL_TYPES[kind].icon} ${name}`, kind });
+            broadcastChannels(roomId);
+            renderGroupChannelsStrip(roomId, true);
+            ov.remove();
+        } else if (act || ev.target === ov) ov.remove();
+    };
+    document.body.appendChild(ov);
+}
+window.addGroupChannel = function() { openChannelCreator("text"); };
+window.addGroupVoiceChannel = function() { openChannelCreator("voice"); };
 
 window.openServerEditorModal = function() {
     const roomId = window.currentRoomId;
     if (!roomId) return;
     const targetRoom = window.activeRooms.find(r => r.id === roomId);
     if (!targetRoom || targetRoom.type === "dm") return;
+    if (!isOwnerOf(targetRoom)) { window.showCustomDialog("Not allowed", "Only the group owner can edit this group."); return; }
 
     pendingEditServerIconDataUrl = targetRoom.icon || null;
     document.getElementById("edit-server-name-input").value = targetRoom.name || "";
@@ -1494,7 +1934,7 @@ window.deleteChannelInEditor = function(roomId, idx) {
 window.saveServerEdits = function() {
     const roomId = window.currentRoomId;
     const targetRoom = window.activeRooms.find(r => r.id === roomId);
-    if (!targetRoom) return;
+    if (!targetRoom || !isOwnerOf(targetRoom)) return;
 
     const newName = document.getElementById("edit-server-name-input").value.trim();
     const newDesc = document.getElementById("edit-server-desc-input").value.trim();
@@ -1518,6 +1958,7 @@ window.saveServerEdits = function() {
             room: SOCIAL_SYNC_ROOM,
             message: {
                 type: "server-update",
+                from: window.currentUser?.name,
                 group: {
                     id: targetRoom.id,
                     name: targetRoom.name,
@@ -1536,51 +1977,230 @@ window.saveServerEdits = function() {
     window.showCustomDialog("Settings applied!", "Server settings updated.");
 };
 
-window.startCallSession = async function(modeLabel) {
+// ================= REAL CALLS (WebRTC mesh, signalled through Scaledrone) =================
+const RTC_CONFIG = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
+let callState = { active: false, roomId: null, kind: "voice", peers: {}, local: null, screen: null, signalRoom: null, ringEl: null };
+
+function callKindFromLabel(label = "") {
+    const l = label.toLowerCase();
+    if (l.includes("screen") || l.includes("stream")) return "stream";
+    if (l.includes("video")) return "video";
+    return "voice";
+}
+function ensureCallStage() {
+    const bar = document.getElementById("active-call-banner");
+    if (!bar) return null;
+    let grid = document.getElementById("call-remote-grid");
+    if (!grid) {
+        grid = document.createElement("div");
+        grid.id = "call-remote-grid";
+        grid.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;";
+        bar.appendChild(grid);
+        const ctl = document.createElement("div");
+        ctl.id = "call-controls";
+        ctl.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;";
+        ctl.innerHTML = `<button type="button" class="secondary-btn" id="call-mute-btn" onclick="toggleCallMute()">🎙️ Mute</button>
+            <button type="button" class="secondary-btn" id="call-cam-btn" onclick="toggleCallCamera()">📷 Camera</button>
+            <button type="button" class="secondary-btn" id="call-share-btn" onclick="toggleCallScreenShare()">🖥️ Share screen</button>`;
+        bar.appendChild(ctl);
+    }
+    return grid;
+}
+function addRemoteTile(peerId, name) {
+    const grid = ensureCallStage();
+    if (!grid || document.getElementById("tile-" + peerId)) return document.getElementById("tile-" + peerId);
+    const tile = document.createElement("div");
+    tile.id = "tile-" + peerId;
+    tile.style.cssText = "position:relative;min-width:160px;max-width:320px;flex:1 1 200px;background:#000;border-radius:10px;overflow:hidden;";
+    tile.innerHTML = `<video autoplay playsinline style="width:100%;display:block;max-height:240px;background:#111;"></video><span style="position:absolute;left:8px;bottom:6px;font-size:12px;background:rgba(0,0,0,.6);color:#fff;padding:2px 8px;border-radius:8px;">@${escapeHTML(name || "guest")}</span>`;
+    grid.appendChild(tile);
+    return tile;
+}
+async function createPeer(peerId, name) {
+    if (callState.peers[peerId]) return callState.peers[peerId];
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const peer = { pc, name, queue: [], videoTx: null };
+    callState.peers[peerId] = peer;
+    const aTrack = callState.local?.getAudioTracks()[0];
+    if (aTrack) pc.addTrack(aTrack, callState.local); else pc.addTransceiver("audio", { direction: "recvonly" });
+    peer.videoTx = pc.addTransceiver("video", { direction: "sendrecv" });
+    const vTrack = (callState.screen || callState.local)?.getVideoTracks()[0];
+    if (vTrack) peer.videoTx.sender.replaceTrack(vTrack).catch(() => {});
+    pc.onicecandidate = (e) => { if (e.candidate) sendCallSignal({ sub: "ice", to: peerId, candidate: e.candidate }); };
+    pc.ontrack = (e) => {
+        const tile = addRemoteTile(peerId, name);
+        const lb = document.getElementById("active-call-label"); if (lb) lb.innerText = "In call";
+        const v = tile?.querySelector("video");
+        if (v && v.srcObject !== e.streams[0]) v.srcObject = e.streams[0] || new MediaStream([e.track]);
+    };
+    pc.onconnectionstatechange = () => { if (["failed", "closed"].includes(pc.connectionState)) closePeer(peerId); };
+    return peer;
+}
+function closePeer(peerId) {
+    const p = callState.peers[peerId];
+    if (p) { try { p.pc.close(); } catch (e) {} delete callState.peers[peerId]; }
+    document.getElementById("tile-" + peerId)?.remove();
+}
+function sendCallSignal(msg) {
+    if (!drone || !callState.signalRoom) return;
+    drone.publish({ room: callState.signalRoom.name, message: { type: "webrtc", from: drone.clientId, name: window.currentUser?.name, ...msg } });
+}
+async function handleCallSignal(p) {
+    if (!callState.active || !drone || p.from === drone.clientId) return;
+    if (p.to && p.to !== drone.clientId) return;
+    try {
+        if (p.sub === "join") {
+            const peer = await createPeer(p.from, p.name);
+            const offer = await peer.pc.createOffer();
+            await peer.pc.setLocalDescription(offer);
+            sendCallSignal({ sub: "offer", to: p.from, sdp: peer.pc.localDescription });
+        } else if (p.sub === "offer") {
+            const peer = await createPeer(p.from, p.name);
+            if (peer.pc.signalingState !== "stable") {
+                if (drone.clientId < p.from) return;
+                await peer.pc.setLocalDescription({ type: "rollback" });
+            }
+            await peer.pc.setRemoteDescription(p.sdp);
+            peer.queue.splice(0).forEach(c => peer.pc.addIceCandidate(c).catch(() => {}));
+            const ans = await peer.pc.createAnswer();
+            await peer.pc.setLocalDescription(ans);
+            sendCallSignal({ sub: "answer", to: p.from, sdp: peer.pc.localDescription });
+        } else if (p.sub === "answer") {
+            const peer = callState.peers[p.from];
+            if (peer && peer.pc.signalingState === "have-local-offer") {
+                await peer.pc.setRemoteDescription(p.sdp);
+                peer.queue.splice(0).forEach(c => peer.pc.addIceCandidate(c).catch(() => {}));
+            }
+        } else if (p.sub === "ice") {
+            const peer = callState.peers[p.from];
+            if (!peer) return;
+            if (peer.pc.remoteDescription) peer.pc.addIceCandidate(p.candidate).catch(() => {});
+            else peer.queue.push(p.candidate);
+        } else if (p.sub === "leave") {
+            closePeer(p.from);
+        }
+    } catch (err) { console.warn("Call signal error:", err); }
+}
+function showCallRing(inv) {
+    if (callState.active || callState.ringEl) return;
+    const ov = document.createElement("div");
+    callState.ringEl = ov;
+    ov.style.cssText = "position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;background:var(--bg-panel,#1c1c1c);color:var(--text-main,#fff);border:1px solid var(--primary,#ff6600);border-radius:14px;padding:14px 18px;display:flex;align-items:center;gap:12px;box-shadow:0 8px 30px rgba(0,0,0,.5);max-width:94vw;";
+    const label = { voice: "voice call", video: "video call", stream: "screen stream" }[inv.kind] || "call";
+    ov.innerHTML = `<img src="${escapeHTML(inv.from.pfp || "")}" style="width:36px;height:36px;border-radius:50%;"><span style="font-size:14px;">@${escapeHTML(inv.from.name)} is starting a ${label}…</span><button type="button" class="secondary-btn" data-act="no">Decline</button><button type="button" class="primary-btn" data-act="yes">Join</button>`;
+    const close = () => { ov.remove(); callState.ringEl = null; };
+    ov.onclick = (ev) => {
+        const act = ev.target.dataset?.act;
+        if (act === "yes") { close(); window.switchRoom(inv.roomId); window.startCallSession(`${label}`, inv.kind, inv.roomId); }
+        else if (act === "no") close();
+    };
+    document.body.appendChild(ov);
+    setTimeout(close, 30000);
+}
+window.handleCallInvite = function(payload) {
+    const me = normalizeHandle(window.currentUser?.name);
+    if (!payload?.roomId || normalizeHandle(payload.from?.name) === me || isBlocked(payload.from?.name)) return;
+    if (window.currentUser?.status === "Do Not Disturb") return;
+    const forMe = payload.to ? normalizeHandle(payload.to) === me : window.activeRooms.some(r => r.id === payload.roomId);
+    if (forMe) { showCallRing(payload); triggerIncomingNotification(payload.from.name, "📞 Incoming call"); }
+};
+
+window.startCallSession = async function(modeLabel = "Voice Call", kindArg = null, roomIdArg = null) {
+    const roomId = roomIdArg || window.currentRoomId;
+    if (!roomId || !drone) { window.showCustomDialog("Call", "Open a chat first, then start a call."); return; }
+    if (!navigator.mediaDevices?.getUserMedia) { window.showCustomDialog("Call unavailable", "This browser can't access your microphone or camera (HTTPS is required)."); return; }
     window.endCallSession();
+    const kind = ["voice", "video", "stream"].includes(kindArg) ? kindArg : callKindFromLabel(modeLabel);
     const bar = document.getElementById("active-call-banner");
     const label = document.getElementById("active-call-label");
     const videoEl = document.getElementById("call-local-video");
 
-    if (bar && label) {
-        label.innerText = `${modeLabel} active`;
-        bar.style.display = "flex";
-    }
-
     try {
-        if (modeLabel.toLowerCase().includes("screen") && navigator.mediaDevices?.getDisplayMedia) {
-            activeMediaStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-            if (videoEl) {
-                videoEl.srcObject = activeMediaStream;
-                videoEl.style.display = "block";
-            }
-        } else if (modeLabel.toLowerCase().includes("video") && navigator.mediaDevices?.getUserMedia) {
-            activeMediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-            if (videoEl) {
-                videoEl.srcObject = activeMediaStream;
-                videoEl.style.display = "block";
-            }
-        } else if (navigator.mediaDevices?.getUserMedia) {
-            activeMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            if (videoEl) videoEl.style.display = "none";
+        if (kind === "stream") {
+            if (!navigator.mediaDevices.getDisplayMedia) throw new Error("Screen sharing isn't supported on this device.");
+            callState.screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+            callState.local = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
+            callState.screen.getVideoTracks()[0].onended = () => window.endCallSession();
+        } else {
+            callState.local = await navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" });
         }
     } catch (err) {
-        if (label) {
-            label.innerText = `${modeLabel} connected (preview mode)`;
-        }
+        window.showCustomDialog("Call failed", err?.message || "Couldn't access your microphone/camera. Check the browser permission.");
+        return;
     }
+    activeMediaStream = callState.local;
+    const preview = callState.screen || callState.local;
+    if (videoEl) { videoEl.srcObject = preview; videoEl.style.display = preview?.getVideoTracks().length ? "block" : "none"; }
+    if (bar && label) { label.innerText = `${modeLabel} — waiting for others…`; bar.style.display = "flex"; }
+    ensureCallStage();
+
+    callState.active = true; callState.roomId = roomId; callState.kind = kind;
+    const signalName = `observable-call-${roomId.replace(/^observable-/, "")}`;
+    const sig = drone.subscribe(signalName);
+    callState.signalRoom = sig;
+    sig.on("data", (p) => { if (p?.type === "webrtc") handleCallSignal(p); });
+    sig.on("open", () => {
+        sendCallSignal({ sub: "join" });
+        const myRoom = window.activeRooms.find(r => r.id === roomId);
+        const dmFriend = myRoom?.type === "dm" ? window.friendsList.find(f => getCanonicalDmRoomId(window.currentUser.name, f.name) === roomId) : null;
+        drone.publish({ room: SOCIAL_SYNC_ROOM, message: { type: "call-invite", roomId, kind, to: dmFriend?.name || null, from: { name: window.currentUser.name, pfp: window.currentUser.pfp } } });
+    });
+};
+
+window.toggleCallMute = function() {
+    const t = callState.local?.getAudioTracks()[0];
+    if (!t) return;
+    t.enabled = !t.enabled;
+    const b = document.getElementById("call-mute-btn");
+    if (b) b.innerText = t.enabled ? "🎙️ Mute" : "🔇 Unmute";
+};
+async function replaceVideoEverywhere(track) {
+    for (const p of Object.values(callState.peers)) { try { await p.videoTx?.sender.replaceTrack(track); } catch (e) {} }
+    const v = document.getElementById("call-local-video");
+    if (v) { v.srcObject = track ? new MediaStream([track]) : null; v.style.display = track ? "block" : "none"; }
+}
+window.toggleCallCamera = async function() {
+    if (!callState.active) return;
+    const cur = callState.local?.getVideoTracks()[0];
+    if (cur) { cur.stop(); callState.local.removeTrack(cur); await replaceVideoEverywhere(null); document.getElementById("call-cam-btn").innerText = "📷 Camera"; return; }
+    try {
+        const cam = await navigator.mediaDevices.getUserMedia({ video: true });
+        const t = cam.getVideoTracks()[0];
+        if (!callState.local) callState.local = new MediaStream();
+        callState.local.addTrack(t);
+        await replaceVideoEverywhere(t);
+        document.getElementById("call-cam-btn").innerText = "📷 Camera off";
+    } catch (e) { window.showCustomDialog("Camera", "Couldn't open the camera."); }
+};
+window.toggleCallScreenShare = async function() {
+    if (!callState.active) return;
+    if (callState.screen) {
+        callState.screen.getTracks().forEach(t => t.stop()); callState.screen = null;
+        await replaceVideoEverywhere(callState.local?.getVideoTracks()[0] || null);
+        document.getElementById("call-share-btn").innerText = "🖥️ Share screen";
+        return;
+    }
+    if (!navigator.mediaDevices.getDisplayMedia) { window.showCustomDialog("Screen share", "Screen sharing isn't supported on this device."); return; }
+    try {
+        callState.screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const t = callState.screen.getVideoTracks()[0];
+        t.onended = () => { if (callState.screen) window.toggleCallScreenShare(); };
+        await replaceVideoEverywhere(t);
+        document.getElementById("call-share-btn").innerText = "⏹ Stop sharing";
+    } catch (e) {}
 };
 
 window.endCallSession = function() {
-    if (activeMediaStream) {
-        activeMediaStream.getTracks().forEach(t => t.stop());
-        activeMediaStream = null;
-    }
+    if (callState.active) sendCallSignal({ sub: "leave" });
+    Object.keys(callState.peers).forEach(closePeer);
+    try { callState.signalRoom?.unsubscribe(); } catch (e) {}
+    callState.local?.getTracks().forEach(t => t.stop());
+    callState.screen?.getTracks().forEach(t => t.stop());
+    callState = { active: false, roomId: null, kind: "voice", peers: {}, local: null, screen: null, signalRoom: null, ringEl: callState.ringEl };
+    activeMediaStream = null;
     const videoEl = document.getElementById("call-local-video");
-    if (videoEl) {
-        videoEl.srcObject = null;
-        videoEl.style.display = "none";
-    }
+    if (videoEl) { videoEl.srcObject = null; videoEl.style.display = "none"; }
+    document.getElementById("call-remote-grid")?.replaceChildren();
     const bar = document.getElementById("active-call-banner");
     if (bar) bar.style.display = "none";
 };
@@ -1755,6 +2375,7 @@ function dispatchComposedPayload(targetRoom, extraFields = {}) {
         fileUrl: extraFields.fileUrl || null,
         codeText: extraFields.codeText ?? null,
         fileSizeLabel: extraFields.fileSizeLabel || null,
+        tagText: getMyTag()?.text || null,
         time: timeStr
     };
 
@@ -1772,6 +2393,9 @@ function dispatchComposedPayload(targetRoom, extraFields = {}) {
                 gif: msgData.gif,
                 imageData: msgData.imageData && msgData.imageData.length < 180000 ? msgData.imageData : null,
                 fileName: msgData.fileName,
+                fileMime: msgData.fileMime,
+                fileUrl: msgData.fileUrl && msgData.fileUrl.length < 180000 ? msgData.fileUrl : null,
+                codeText: msgData.codeText && msgData.codeText.length < 100000 ? msgData.codeText : null,
                 fileSizeLabel: msgData.fileSizeLabel,
                 time: timeStr
             }
@@ -1812,6 +2436,7 @@ window.sendMessage = function(event) {
 
     dispatchComposedPayload(window.currentRoomId, { text });
     input.value = "";
+    input.style.height = "auto";
 };
 
 window.togglePicker = function(type) {
@@ -1858,12 +2483,70 @@ function renderEmojiCategories() {
     });
 }
 
+let EMOJI_INDEX = [];
+let emojiViewMode = "std";
+async function loadFullEmojiSet() {
+    try {
+        const r = await fetch("https://cdn.jsdelivr.net/npm/emojibase-data@15.3.2/en/compact.json");
+        const data = await r.json();
+        const names = { 0: "Smileys", 1: "People", 3: "Animals", 4: "Food", 5: "Travel", 6: "Activities", 7: "Objects", 8: "Symbols", 9: "Flags" };
+        const cats = {};
+        data.forEach(e => {
+            const g = names[e.group];
+            if (!g) return;
+            (cats[g] = cats[g] || []).push(e.unicode);
+            EMOJI_INDEX.push({ e: e.unicode, t: `${e.label} ${(e.tags || []).join(" ")}`.toLowerCase() });
+        });
+        Object.keys(EMOJI_CATEGORIES).forEach(k => delete EMOJI_CATEGORIES[k]);
+        Object.assign(EMOJI_CATEGORIES, cats);
+        if (!EMOJI_CATEGORIES[activeEmojiCategory]) activeEmojiCategory = "Smileys";
+        renderEmojiCategories();
+        renderEmojiGrid();
+    } catch (err) { console.warn("Full emoji set unavailable, using built-in list:", err); }
+}
+function ensureEmojiSearchBar() {
+    const grid = document.getElementById("emoji-picker-grid");
+    if (!grid || document.getElementById("emoji-search-input")) return;
+    const inp = document.createElement("input");
+    inp.type = "text"; inp.id = "emoji-search-input"; inp.placeholder = "Search emojis (e.g. heart, cat, pizza)…"; inp.autocomplete = "off";
+    inp.style.cssText = "width:100%;box-sizing:border-box;margin:0 0 8px;padding:8px 12px;border-radius:10px;";
+    inp.oninput = () => renderEmojiGrid();
+    grid.parentNode.insertBefore(inp, grid);
+    const bar = document.createElement("div");
+    bar.id = "group-assets-bar";
+    bar.style.cssText = "display:flex;gap:6px;margin-bottom:8px;";
+    bar.innerHTML = `<button type="button" class="secondary-btn" data-m="std" style="padding:4px 10px;font-size:12px;">😀 Emojis</button><button type="button" class="secondary-btn" data-m="groupEmoji" style="padding:4px 10px;font-size:12px;">⭐ Group emojis</button><button type="button" class="secondary-btn" data-m="stickers" style="padding:4px 10px;font-size:12px;">🖼️ Stickers</button>`;
+    bar.onclick = (e) => { const m = e.target.dataset?.m; if (m) { emojiViewMode = m; renderEmojiGrid(); } };
+    inp.insertAdjacentElement("beforebegin", bar);
+}
 function renderEmojiGrid() {
+    ensureEmojiSearchBar();
+    const q = (document.getElementById("emoji-search-input")?.value || "").trim().toLowerCase();
     const gridEl = document.getElementById("emoji-picker-grid");
     if (!gridEl) return;
     gridEl.innerHTML = "";
 
-    const list = EMOJI_CATEGORIES[activeEmojiCategory] || [];
+    if (emojiViewMode !== "std") {
+        const meta = window.groupMeta[window.currentRoomId] || emptyMeta();
+        const items = (emojiViewMode === "groupEmoji" ? meta.emojis : meta.stickers).filter(x => !q || x.name.toLowerCase().includes(q));
+        if (!items.length) { gridEl.innerHTML = `<div style="grid-column:1/-1;padding:14px;font-size:13px;opacity:.7;">${emojiViewMode === "groupEmoji" ? "This group has no custom emojis yet." : "This group has no stickers yet."} The group owner can add them in Group Settings.</div>`; return; }
+        items.forEach(x => {
+            const item = document.createElement("div");
+            item.className = "picker-item";
+            item.title = x.name;
+            item.innerHTML = `<img src="${x.url}" alt="${escapeHTML(x.name)}" style="width:${emojiViewMode === "groupEmoji" ? 32 : 64}px;height:${emojiViewMode === "groupEmoji" ? 32 : 64}px;object-fit:contain;">`;
+            item.onclick = () => {
+                if (emojiViewMode === "groupEmoji") { const input = document.getElementById("message-input"); input.value += `:${x.name}:`; input.focus(); }
+                else if (window.currentRoomId) { dispatchComposedPayload(window.currentRoomId, { gif: x.url, fileName: `${x.name}.webp` }); document.getElementById("media-picker").style.display = "none"; }
+            };
+            gridEl.appendChild(item);
+        });
+        return;
+    }
+
+    const list = q
+        ? (EMOJI_INDEX.length ? EMOJI_INDEX.filter(x => x.t.includes(q)).map(x => x.e) : Object.values(EMOJI_CATEGORIES).flat().filter(x => x.includes(q)))
+        : (EMOJI_CATEGORIES[activeEmojiCategory] || []);
     list.forEach(em => {
         const item = document.createElement("div");
         item.className = "picker-item";
@@ -1884,33 +2567,58 @@ window.setGifSource = function(source, btnEl) {
     window.searchGifs();
 };
 
+let gifState = { query: "", giphyOffset: 0, tenorPos: "", done: true, loading: false, seen: new Set() };
+
+async function fetchGifPage(query) {
+    const out = [];
+    if ((activeGifSource === "all" || activeGifSource === "giphy") && GIPHY_API_KEY) {
+        try {
+            const res = await fetch(`https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(GIPHY_API_KEY)}&q=${encodeURIComponent(query)}&limit=18&offset=${gifState.giphyOffset}`);
+            const data = await res.json();
+            (data.data || []).forEach(g => {
+                const url = g.images?.fixed_height?.url || g.images?.downsized?.url;
+                if (url) out.push({ title: g.title || query, source: "giphy", url });
+            });
+            gifState.giphyOffset += (data.data || []).length;
+        } catch (e) {}
+    }
+    if ((activeGifSource === "all" || activeGifSource === "tenor") && TENOR_API_KEY && gifState.tenorPos !== "END") {
+        try {
+            const res = await fetch(`https://tenor.googleapis.com/v2/search?q=${encodeURIComponent(query)}&key=${encodeURIComponent(TENOR_API_KEY)}&limit=18${gifState.tenorPos ? "&pos=" + encodeURIComponent(gifState.tenorPos) : ""}`);
+            const data = await res.json();
+            (data.results || []).forEach(item => {
+                const url = item.media_formats?.gif?.url || item.media_formats?.tinygif?.url;
+                if (url) out.push({ title: item.content_description || query, source: "tenor", url });
+            });
+            gifState.tenorPos = data.next || "END";
+        } catch (e) { gifState.tenorPos = "END"; }
+    }
+    return out.filter(g => !gifState.seen.has(g.url) && gifState.seen.add(g.url));
+}
+
+function showGifEndNote() {
+    const grid = document.getElementById("gif-picker-grid");
+    if (!grid || grid.querySelector(".gif-end-note")) return;
+    const note = document.createElement("div");
+    note.className = "gif-end-note";
+    note.style.cssText = "grid-column:1/-1;text-align:center;padding:14px;font-size:13px;opacity:.7;";
+    note.innerText = "That's all the GIFs we found…";
+    grid.appendChild(note);
+}
+
+async function loadMoreGifs() {
+    if (gifState.done || gifState.loading) return;
+    gifState.loading = true;
+    const more = await fetchGifPage(gifState.query);
+    gifState.loading = false;
+    if (more.length === 0) { gifState.done = true; showGifEndNote(); return; }
+    renderGifResults(more, true);
+}
+
 window.searchGifs = async function() {
     const query = (document.getElementById("gif-search-input")?.value || "").trim().toLowerCase();
-    const apiResults = [];
-
-    if (query) {
-        if ((activeGifSource === "all" || activeGifSource === "giphy") && GIPHY_API_KEY) {
-            try {
-                const res = await fetch(`https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(GIPHY_API_KEY)}&q=${encodeURIComponent(query)}&limit=12`);
-                const data = await res.json();
-                (data.data || []).forEach(g => {
-                    const url = g.images?.fixed_height?.url || g.images?.downsized?.url;
-                    if (url) apiResults.push({ title: g.title || query, source: "giphy", url });
-                });
-            } catch (e) {}
-        }
-
-        if ((activeGifSource === "all" || activeGifSource === "tenor") && TENOR_API_KEY) {
-            try {
-                const res = await fetch(`https://tenor.googleapis.com/v2/search?q=${encodeURIComponent(query)}&key=${encodeURIComponent(TENOR_API_KEY)}&limit=12`);
-                const data = await res.json();
-                (data.results || []).forEach(item => {
-                    const url = item.media_formats?.gif?.url || item.media_formats?.tinygif?.url;
-                    if (url) apiResults.push({ title: item.content_description || query, source: "tenor", url });
-                });
-            } catch (e) {}
-        }
-    }
+    gifState = { query, giphyOffset: 0, tenorPos: "", done: !query, loading: false, seen: new Set() };
+    const apiResults = query ? await fetchGifPage(query) : [];
 
     const filteredSuggestions = GIF_SUGGESTIONS.filter(g => {
         const matchesSource = activeGifSource === "all" || g.source === activeGifSource;
@@ -1919,14 +2627,20 @@ window.searchGifs = async function() {
         return g.title.toLowerCase().includes(query) || g.query.toLowerCase().includes(query);
     });
 
-    const combined = apiResults.length > 0 ? [...apiResults, ...filteredSuggestions] : filteredSuggestions;
-    renderGifResults(combined);
+    renderGifResults(apiResults.length > 0 ? [...apiResults, ...filteredSuggestions] : filteredSuggestions);
+    if (query && apiResults.length === 0) { gifState.done = true; showGifEndNote(); }
 };
 
-function renderGifResults(items) {
+document.addEventListener("scroll", (e) => {
+    const t = e.target;
+    if (!t || !["gif-picker-grid", "gif-picker-panel", "media-picker"].includes(t.id)) return;
+    if (t.scrollTop + t.clientHeight >= t.scrollHeight - 80) loadMoreGifs();
+}, true);
+
+function renderGifResults(items, append = false) {
     const grid = document.getElementById("gif-picker-grid");
     if (!grid) return;
-    grid.innerHTML = "";
+    if (!append) grid.innerHTML = "";
 
     items.forEach(gifItem => {
         const card = document.createElement("div");
@@ -2034,6 +2748,20 @@ window.openFilePreviewById = function(msgId) {
             dlBtn.innerText = "Download";
             dlBtn.onclick = () => triggerDownloadUrl(mediaSrc, name);
             actionsEl.appendChild(dlBtn);
+            const cpBtn = document.createElement("button");
+            cpBtn.type = "button"; cpBtn.className = "secondary-btn"; cpBtn.innerText = "Copy";
+            cpBtn.onclick = async () => {
+                try { await navigator.clipboard.writeText(mediaSrc); cpBtn.innerText = "Copied!"; }
+                catch (e) { window.showCustomDialog("Copy failed", "Your browser blocked copying."); }
+            };
+            actionsEl.appendChild(cpBtn);
+            const shBtn = document.createElement("button");
+            shBtn.type = "button"; shBtn.className = "secondary-btn"; shBtn.innerText = "Share";
+            shBtn.onclick = () => {
+                if (navigator.share && !mediaSrc.startsWith("data:")) navigator.share({ title: name, url: mediaSrc }).catch(() => {});
+                else navigator.clipboard?.writeText(mediaSrc).then(() => { shBtn.innerText = "Link copied"; });
+            };
+            actionsEl.appendChild(shBtn);
         }
     } else if (isPdfFile(name, item.fileMime)) {
         bodyEl.innerHTML = mediaSrc
@@ -2271,6 +2999,7 @@ window.openUserProfileModal = function(username) {
 
     activeProfileUsername = cleanName;
     const friend = window.friendsList.find(f => normalizeHandle(f.name) === normalizeHandle(cleanName));
+    const info = friend || window.knownUsers[normalizeHandle(cleanName)] || null;
     const modal = document.getElementById("user-profile-modal");
     if (!modal) return;
 
@@ -2282,19 +3011,58 @@ window.openUserProfileModal = function(username) {
     const sinceEl = document.getElementById("view-user-since");
     const addBtn = document.getElementById("view-user-add-friend-btn");
 
-    const pfp = friend?.pfp || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(cleanName)}`;
-    bannerEl.style.backgroundColor = friend?.bannerColor || "var(--primary)";
-    bannerEl.style.backgroundImage = friend?.bannerUrl ? `url('${friend.bannerUrl.replace(/'/g, "%27")}')` : "";
+    const pfp = info?.pfp || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(cleanName)}`;
+    bannerEl.style.backgroundColor = info?.bannerColor || "var(--primary)";
+    bannerEl.style.backgroundImage = info?.bannerUrl ? `url('${friend.bannerUrl.replace(/'/g, "%27")}')` : "";
     pfpEl.src = pfp;
-    statusEl.innerText = friend?.status || "Online";
-    userEl.innerText = `@${cleanName} ${friend?.tag || ""}`;
-    bioEl.innerText = friend?.bio || "HubPipe member.";
-    sinceEl.innerText = `Member since: ${friend?.memberSince || "Nov 2026"}`;
+    statusEl.innerText = info?.status || "Online";
+    userEl.innerText = `@${cleanName} ${info?.tag || ""}`;
+    bioEl.innerText = info?.bio || "HubPipe member.";
+    let tagEl = document.getElementById("view-user-tag");
+    if (!tagEl) { tagEl = document.createElement("div"); tagEl.id = "view-user-tag"; userEl.insertAdjacentElement("afterend", tagEl); }
+    tagEl.innerHTML = "";
+    if (info?.tagText && info?.tagRoom) {
+        const room = info.tagRoom;
+        loadGroupMeta(room).then(m => {
+            if (normalizeHandle(activeProfileUsername) !== normalizeHandle(cleanName)) return;
+            tagEl.innerHTML = `<span class="msg-tag" title="Group tag">${m.tag?.icon ? `<img src="${m.tag.icon}" style="width:16px;height:16px;border-radius:4px;vertical-align:middle;margin-right:4px;">` : ""}${escapeHTML(info.tagText)}</span>`;
+        });
+    }
+    let sgEl = document.getElementById("view-user-shared-groups");
+    if (!sgEl) { sgEl = document.createElement("div"); sgEl.id = "view-user-shared-groups"; sgEl.style.cssText = "font-size:12px;margin-top:10px;opacity:.85;"; bioEl.insertAdjacentElement("afterend", sgEl); }
+    window.requestSharedGroups(cleanName);
+    sinceEl.innerText = `Member since: ${info?.memberSince || "Nov 2026"}`;
     if (addBtn) {
         addBtn.style.display = friend ? "none" : "inline-flex";
     }
 
+    let blk = document.getElementById("view-user-block-btn");
+    if (!blk && addBtn) {
+        blk = document.createElement("button");
+        blk.type = "button"; blk.id = "view-user-block-btn"; blk.className = "secondary-btn";
+        addBtn.parentNode.appendChild(blk);
+    }
+    if (blk) {
+        blk.innerText = isBlocked(cleanName) ? "Unblock" : "Block";
+        blk.onclick = () => window.toggleBlockUser(cleanName);
+    }
     modal.style.display = "flex";
+};
+
+window.toggleBlockUser = function(name) {
+    const h = normalizeHandle(name);
+    let list = getBlocked();
+    if (list.includes(h)) list = list.filter(x => x !== h);
+    else {
+        list.push(h);
+        window.friendsList = window.friendsList.filter(f => normalizeHandle(f.name) !== h);
+        window.incomingFriendRequests = window.incomingFriendRequests.filter(f => normalizeHandle(f.name) !== h);
+    }
+    localStorage.setItem(getAccountStorageKey("blocked"), JSON.stringify(list));
+    saveAccountState();
+    window.renderHubState();
+    window.closeUserProfileModal();
+    window.showCustomDialog(list.includes(h) ? "User blocked" : "User unblocked", list.includes(h) ? `@${name} can no longer message you or send friend requests.` : `@${name} was unblocked.`);
 };
 
 window.closeUserProfileModal = function() {
@@ -2335,6 +3103,8 @@ window.openOwnProfileModal = function() {
     prev.style.backgroundColor = window.currentUser.bannerColor || "#ff6600";
     prev.style.backgroundImage = window.currentUser.bannerUrl ? `url('${window.currentUser.bannerUrl.replace(/'/g, "%27")}')` : "";
 
+    const gp = document.getElementById("own-groups-privacy");
+    if (gp) gp.value = localStorage.getItem(getAccountStorageKey("groups-privacy")) || "friends";
     document.getElementById("own-profile-modal").style.display = "flex";
 };
 
@@ -2377,7 +3147,7 @@ window.saveOwnProfileCustomization = function() {
     syncHeaderAndFooterProfile();
     syncOwnAvatarInPastMessages(window.currentUser.name, window.currentUser.pfp);
     registerSavedAccount(window.currentUser);
-    saveAccountState();
+    afterProfileChange(oldName);
     window.closeOwnProfileModal();
     window.showCustomDialog("Settings applied!", "Your profile customization has been saved.");
 };
@@ -2501,6 +3271,7 @@ window.createNewChat = function() {
         id: roomId,
         name: inputVal,
         desc: descVal || "Hello this is a Group Chat Description!",
+        ownerName: window.currentUser?.name,
         icon: pendingGroupIconDataUrl || null,
         banner: pendingGroupBannerDataUrl || null,
         visibility,
@@ -2511,6 +3282,7 @@ window.createNewChat = function() {
     window.activeRooms.unshift(newGroupObj);
     if (visibility === "public") {
         window.discoverableGroups.unshift(newGroupObj);
+        if (isCloudUid(window.currentUser?.uid)) setDoc(doc(db, "discoverGroups", String(newGroupObj.id)), JSON.parse(JSON.stringify(newGroupObj))).catch(e => console.warn("Discover save failed:", e));
         if (discoverDroneRoom && drone) {
             drone.publish({
                 room: DISCOVER_SYNC_ROOM,
@@ -2585,6 +3357,7 @@ window.saveProfileChanges = function() {
         if (!newPfp.startsWith("data:") && auth.currentUser) {
             updateProfile(auth.currentUser, { displayName: newName, photoURL: newPfp }).catch(() => {});
         }
+        afterProfileChange(oldName);
     }
 
     const kb = {
@@ -2657,8 +3430,11 @@ window.toggleLightDarkMode = function() {
 function applyThemeColors(accent, sidebar, hubBg, mode = "dark") {
     document.documentElement.setAttribute("data-theme", mode);
     updateLightDarkButtonLabel(mode);
-    document.documentElement.style.setProperty("--primary", accent);
-    document.documentElement.style.setProperty("--primary-hover", accent);
+    const isGrad = typeof accent === "string" && accent.includes("gradient");
+    const solid = isGrad ? ((accent.match(/#[0-9a-fA-F]{3,8}/) || ["#ff6600"])[0]) : accent;
+    document.documentElement.style.setProperty("--primary", solid);
+    document.documentElement.style.setProperty("--primary-hover", solid);
+    document.documentElement.style.setProperty("--primary-gradient", isGrad ? accent : "none");
     document.documentElement.style.setProperty("--bg-sidebar", sidebar);
     document.documentElement.style.setProperty("--bg-hub", hubBg);
 
@@ -2672,17 +3448,14 @@ function applyThemeColors(accent, sidebar, hubBg, mode = "dark") {
 
 window.applyThemePreset = function(accent, sidebar, hubBg, mode = "dark") {
     applyThemeColors(accent, sidebar, hubBg, mode);
+    pushCloudState();
     localStorage.setItem(getAccountStorageKey("theme"), JSON.stringify({ accent, sidebar, hubBg, mode }));
 };
 
 window.applyGradientTheme = function(gradientCss, sidebar, hubBg) {
-    document.documentElement.setAttribute("data-theme", "dark");
-    updateLightDarkButtonLabel("dark");
-    document.documentElement.style.setProperty("--primary", gradientCss);
-    document.documentElement.style.setProperty("--primary-hover", gradientCss);
-    document.documentElement.style.setProperty("--bg-sidebar", sidebar);
-    document.documentElement.style.setProperty("--bg-hub", hubBg);
+    applyThemeColors(gradientCss, sidebar, hubBg, "dark");
     localStorage.setItem(getAccountStorageKey("theme"), JSON.stringify({ accent: gradientCss, sidebar, hubBg, mode: "dark" }));
+    pushCloudState();
 };
 
 window.previewCustomTheme = function() {
@@ -2758,6 +3531,78 @@ window.applyLanguageSelection = function(langCode, showDialog = true) {
     }
 };
 
+const EXTRA_SHORTCUTS = [
+    { id: "focus", label: "Focus message box", def: "Ctrl+/", run: () => document.getElementById("message-input")?.focus() },
+    { id: "emoji", label: "Open emoji picker", def: "Ctrl+E", run: () => window.togglePicker("emoji") },
+    { id: "gif", label: "Open GIF picker", def: "Ctrl+G", run: () => window.togglePicker("gif") },
+    { id: "list", label: "Show shortcut list", def: "Ctrl+K", run: () => window.openShortcutList() }
+];
+const DEFAULT_CORE = { "keybind-sidebar-input": "Ctrl+B", "keybind-settings-input": "Ctrl+,", "keybind-hub-input": "Ctrl+H", "keybind-discover-input": "Ctrl+D" };
+function getExtraBinds() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(getAccountStorageKey("keybinds-extra")) || "{}"); } catch (e) {}
+    return EXTRA_SHORTCUTS.map(x => ({ ...x, combo: saved[x.id] || x.def }));
+}
+function comboFromEvent(e) {
+    if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
+    const p = [];
+    if (e.ctrlKey || e.metaKey) p.push("Ctrl");
+    if (e.altKey) p.push("Alt");
+    if (e.shiftKey) p.push("Shift");
+    p.push(e.key.length === 1 ? e.key.toUpperCase() : e.key);
+    return p.join("+");
+}
+window.openShortcutList = function() {
+    const core = [["Toggle left sidebar", "keybind-sidebar-input"], ["Open settings", "keybind-settings-input"], ["Go to Hub home", "keybind-hub-input"], ["Toggle Discover", "keybind-discover-input"]]
+        .map(([l, id]) => [l, document.getElementById(id)?.value || DEFAULT_CORE[id]]);
+    const rows = [...core, ...getExtraBinds().map(x => [x.label, x.combo])];
+    window.showCustomDialog("Keyboard shortcuts", rows.map(([l, c]) => `${c}   —   ${l}`).join("\n") + "\n\nEdit them in Settings → Keybinds.");
+};
+function setupShortcutsUI() {
+    const panel = document.getElementById("settings-cat-keybinds");
+    if (!panel || panel.dataset.ready) return;
+    panel.dataset.ready = "1";
+    const lbl = 'font-size:12px; color:#aaaaaa; display:block; margin-bottom:6px;';
+    getExtraBinds().forEach(x => {
+        panel.insertAdjacentHTML("beforeend", `<label style="${lbl}">${x.label} Keybind</label><input type="text" id="keybind-extra-${x.id}" value="${x.combo}">`);
+    });
+    panel.insertAdjacentHTML("afterbegin", '<p style="font-size:12px;opacity:.7;margin:0 0 10px;">Click a box and press the new key combination to change it. Press Esc to cancel, Backspace to reset to default.</p>');
+    panel.insertAdjacentHTML("beforeend", '<div style="display:flex;gap:8px;margin-top:8px;"><button type="button" class="secondary-btn" onclick="openShortcutList()">View all shortcuts</button><button type="button" class="secondary-btn" onclick="resetAllShortcuts()">Reset to defaults</button></div>');
+    panel.querySelectorAll("input[id^='keybind-']").forEach(inp => {
+        inp.readOnly = true;
+        inp.addEventListener("keydown", (e) => {
+            e.preventDefault(); e.stopPropagation();
+            if (e.key === "Escape") { inp.blur(); return; }
+            if (e.key === "Backspace") {
+                inp.value = DEFAULT_CORE[inp.id] || EXTRA_SHORTCUTS.find(x => "keybind-extra-" + x.id === inp.id)?.def || inp.value;
+            } else {
+                const c = comboFromEvent(e);
+                if (!c) return;
+                const clash = [...panel.querySelectorAll("input[id^='keybind-']")].find(o => o !== inp && o.value.toLowerCase() === c.toLowerCase());
+                if (clash) { window.showCustomDialog("Shortcut in use", `${c} is already assigned. Pick another combination.`); return; }
+                inp.value = c;
+            }
+            if (inp.id.startsWith("keybind-extra-")) {
+                const saved = {};
+                EXTRA_SHORTCUTS.forEach(x => { saved[x.id] = document.getElementById("keybind-extra-" + x.id).value; });
+                localStorage.setItem(getAccountStorageKey("keybinds-extra"), JSON.stringify(saved));
+            }
+            inp.blur();
+        });
+    });
+}
+window.resetAllShortcuts = function() {
+    Object.entries(DEFAULT_CORE).forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.value = v; });
+    EXTRA_SHORTCUTS.forEach(x => { const el = document.getElementById("keybind-extra-" + x.id); if (el) el.value = x.def; });
+    localStorage.removeItem(getAccountStorageKey("keybinds-extra"));
+    window.showCustomDialog("Shortcuts reset", "Core shortcuts return to default after you press Save in settings.");
+};
+document.addEventListener("keydown", (e) => {
+    if (e.target?.id?.startsWith("keybind-")) return;
+    if (!window.currentUser) return;
+    getExtraBinds().forEach(x => { if (matchesKeybind(e, x.combo)) { e.preventDefault(); x.run(); } });
+});
+
 function matchesKeybind(event, comboStr) {
     if (!comboStr) return false;
     const parts = comboStr.toLowerCase().split("+").map(s => s.trim());
@@ -2770,7 +3615,7 @@ function matchesKeybind(event, comboStr) {
         (event.ctrlKey || event.metaKey) === needsCtrl &&
         event.shiftKey === needsShift &&
         event.altKey === needsAlt &&
-        event.key.toLowerCase() === keyPart
+        event.key.toLowerCase() === keyPart.toLowerCase()
     );
 }
 

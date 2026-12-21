@@ -29,7 +29,7 @@ const firebaseConfig = {
 
 const GIPHY_API_KEY = "R7YEl6RpmQCxoZZvVEaO8pNR6vX4fQvq";
 const TENOR_API_KEY = "R7YEl6RpmQCxoZZvVEaO8pNR6vX4fQvq";
-const REPORT_EMAIL_TARGET = "wadifayad@gmail.com";
+const REPORT_EMAIL_TARGET = "brostoplookingonmyemailyoudumbass@gmail.com";
 const DISCOVER_SYNC_ROOM = "observable-hubpipe-discover-v1";
 const SOCIAL_SYNC_ROOM = "observable-hubpipe-social-v1";
 const MAX_SAVED_ACCOUNTS = 10;
